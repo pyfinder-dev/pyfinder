@@ -18,6 +18,7 @@ from pyfinder.finderconfigs import (
     build_default_selector,
 )
 from pyfinder.finderutils import FinderSolution
+from pyfinder.services.alert_evidence import before_collection
 from pyfinder.services.eventtracker import EventTracker
 from pyfinder.services.shakemap_inputs import ShakeMapCalculationBusy
 from pyfinder.services.querypolicy import build_service_policies
@@ -234,6 +235,9 @@ class FollowUpScheduler:
         service,
         current_delay_time,
         diagnostic,
+        manager=None,
+        before_execution=False,
+        event_meta=None,
     ):
         """Fail one assigned item and verify that it was still processing."""
         identity = (event_id, service, current_delay_time)
@@ -243,9 +247,32 @@ class FollowUpScheduler:
             if execution_id is not None:
                 # Durable notification intent precedes the terminal transition.
                 # This does not send mail or change the scientific outcome.
-                notifier.enqueue(execution_id, local_failure_diagnostic(
-                    execution_id, event_id, service, diagnostic,
-                ))
+                report = local_failure_diagnostic(execution_id, event_id, service, diagnostic)
+                # Empty provider results may stop the run before input files
+                # exist. Preserve the same attempt's service summary anyway.
+                if manager is not None:
+                    report["event_context"] = manager.alert_event_context()
+                elif before_execution:
+                    report["event_context"] = before_collection(self.configuration)
+                context = report.setdefault("event_context", {})
+                context.setdefault("current_delay", current_delay_time)
+                # Selection and dispatch can fail before the manager captures
+                # inputs. Keep the original alert identity for those emails.
+                if event_meta is not None:
+                    if EventTracker.Field.next_delay_time in event_meta:
+                        key = ("nominal_next_delay" if getattr(self, "provider_backed", False)
+                               else "minutes_until_next_update")
+                        context.setdefault(key, event_meta[EventTracker.Field.next_delay_time])
+                    source = event_meta.get(EventTracker.Field.event_context)
+                    announcement = event_meta.get(EventTracker.Field.alert_identity)
+                    if announcement and announcement["event_id"] == event_id:
+                        context.update(announcement)
+                    elif isinstance(source, EventContext) and source.get_event_id() == event_id:
+                        context.update(
+                            event_id=event_id, magnitude=source.get_magnitude(),
+                            region=event_meta.get(EventTracker.Field.region),
+                        )
+                notifier.enqueue(execution_id, report)
         affected_rows = self.tracker.mark_failed(
             event_id=event_id,
             service=service,
@@ -269,6 +296,7 @@ class FollowUpScheduler:
         event_meta,
         policy,
         diagnostic,
+        manager=None,
     ):
         """Persist one failed attempt and apply the current retry policy."""
         identity = (event_id, service, current_delay_time)
@@ -332,6 +360,8 @@ class FollowUpScheduler:
             service=service,
             current_delay_time=current_delay_time,
             diagnostic=terminal_diagnostic,
+            manager=manager,
+            event_meta=event_meta,
         )
 
     def _handle_event(
@@ -399,6 +429,7 @@ class FollowUpScheduler:
             event_id,
             current_delay_time,
         )
+        finder_manager = None
         try:
             event_context = event_meta.get(EventTracker.Field.event_context)
             context_diagnostic = event_meta.get(
@@ -465,6 +496,7 @@ class FollowUpScheduler:
                 event_meta=event_meta,
                 policy=policy,
                 diagnostic=diagnostic,
+                manager=finder_manager,
             )
             return None
 
@@ -480,6 +512,7 @@ class FollowUpScheduler:
                 event_meta=event_meta,
                 policy=policy,
                 diagnostic=diagnostic,
+                manager=finder_manager,
             )
             return None
 
@@ -761,6 +794,8 @@ class FollowUpScheduler:
     def _capture_shakemap(self, link, record, *, final, final_outcome=None, local_error=None):
         """Freeze evidence and notification intent before any same-ID replacement."""
         value = shakemap_diagnostic(record)
+        if link.get("event_id"):
+            value["source_event_id"] = link["event_id"]
         workflow = self.shakemap_workflow
         chain = workflow.attempt_chain(link["attempt_id"])
         value["attempts"] = [shakemap_diagnostic(item) for item in chain]
@@ -1152,6 +1187,7 @@ class FollowUpScheduler:
                 )
                 if event_meta is None:
                     self._terminally_fail_assigned_item(
+                        before_execution=True,
                         event_id=event_id,
                         service=service,
                         current_delay_time=current_delay_time,
@@ -1163,6 +1199,7 @@ class FollowUpScheduler:
                     continue
                 if not isinstance(event_meta, Mapping):
                     self._terminally_fail_assigned_item(
+                        before_execution=True,
                         event_id=event_id,
                         service=service,
                         current_delay_time=current_delay_time,
@@ -1177,6 +1214,8 @@ class FollowUpScheduler:
                 )
                 if stored_delay is None or stored_delay != current_delay_time:
                     self._terminally_fail_assigned_item(
+                        event_meta=event_meta,
+                        before_execution=True,
                         event_id=event_id,
                         service=service,
                         current_delay_time=current_delay_time,
@@ -1191,6 +1230,8 @@ class FollowUpScheduler:
                 self.logger.info("Policy for service %s: %s", service, policy)
                 if policy is None:
                     self._terminally_fail_assigned_item(
+                        event_meta=event_meta,
+                        before_execution=True,
                         event_id=event_id,
                         service=service,
                         current_delay_time=current_delay_time,
@@ -1234,6 +1275,8 @@ class FollowUpScheduler:
                     )
                     try:
                         self._terminally_fail_assigned_item(
+                            event_meta=event_meta,
+                            before_execution=True,
                             event_id=event_id,
                             service=service,
                             current_delay_time=current_delay_time,

@@ -72,9 +72,11 @@ class PolicyStartupTests(unittest.TestCase):
             events.append("logger")
             return logger
 
+        failure = ValueError("invalid startup policy")
+
         def fail_validation():
             events.append("policy")
-            raise ValueError("invalid startup policy")
+            raise failure
 
         with mock.patch.object(
             start_monitoring, "file_logger", side_effect=configure_logger
@@ -101,11 +103,12 @@ class PolicyStartupTests(unittest.TestCase):
         ) as database_connect, mock.patch.object(
             socket, "socket", autospec=True
         ) as socket_constructor:
-            with self.assertRaisesRegex(ValueError, "invalid startup policy"):
+            with self.assertRaises(ValueError) as raised:
                 start_monitoring.start_services(
                     runtime_context=self.runtime_context()
                 )
 
+        self.assertIs(raised.exception, failure)
         self.assertEqual(events, ["logger", "logger", "logger", "policy"])
         logger.exception.assert_called_once()
         selector_builder.assert_not_called()
@@ -330,9 +333,11 @@ class PolicyStartupTests(unittest.TestCase):
             events.append("logger")
             return logger
 
+        failure = ValueError("invalid listener policy")
+
         def fail_validation():
             events.append("policy")
-            raise ValueError("invalid listener policy")
+            raise failure
 
         with mock.patch(
             "pyfinder.utils.customlogger.file_logger",
@@ -348,9 +353,10 @@ class PolicyStartupTests(unittest.TestCase):
         ) as database_connect, mock.patch.object(
             socket, "socket", autospec=True
         ) as socket_constructor:
-            with self.assertRaisesRegex(ValueError, "invalid listener policy"):
+            with self.assertRaises(ValueError) as raised:
                 seismiclistener.start_emsc_listener(logger=logger)
 
+        self.assertIs(raised.exception, failure)
         self.assertEqual(events, ["policy"])
         file_logger.assert_not_called()
         logger.exception.assert_called_once()
@@ -369,9 +375,11 @@ class PolicyStartupTests(unittest.TestCase):
             events.append("logger")
             return logger
 
+        failure = ValueError("invalid scheduler policy")
+
         def fail_validation():
             events.append("policy")
-            raise ValueError("invalid scheduler policy")
+            raise failure
 
         with mock.patch.object(
             scheduler.FollowUpScheduler,
@@ -392,9 +400,10 @@ class PolicyStartupTests(unittest.TestCase):
         ) as executor_constructor, mock.patch.object(
             sqlite3, "connect", autospec=True
         ) as database_connect:
-            with self.assertRaisesRegex(ValueError, "invalid scheduler policy"):
+            with self.assertRaises(ValueError) as raised:
                 scheduler.FollowUpScheduler()
 
+        self.assertIs(raised.exception, failure)
         self.assertEqual(events, ["logger", "policy"])
         logger.exception.assert_called_once()
         selector_builder.assert_not_called()

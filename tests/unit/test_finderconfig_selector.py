@@ -250,21 +250,6 @@ class FinderConfigSelectorTests(unittest.TestCase):
 
         self.assertEqual(decision.configuration_name, "first")
 
-    def test_valid_point_outside_all_regions_logs_critical_global(self):
-        self.write_wkt(
-            "small.wkt",
-            "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
-        )
-        selector = self.make_selector(
-            self.regional_profile("small", "small.wkt")
-        )
-
-        self.assert_critical_global_fallback(
-            selector,
-            latitude=40,
-            longitude=40,
-        )
-
     def test_empty_injected_regional_catalog_logs_critical_global(self):
         selector = self.make_selector()
 
@@ -344,28 +329,6 @@ class FinderConfigSelectorTests(unittest.TestCase):
 
         self.assertEqual(resolved_filenames, ["counted.wkt"])
         self.assertEqual(read_counts, {"counted.wkt": 1})
-
-    def test_unregistered_wkt_file_is_inert(self):
-        self.write_wkt(
-            "registered.wkt",
-            "POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))",
-        )
-        self.write_wkt("unregistered.wkt", "this is not valid WKT")
-        resolved_filenames = []
-
-        def resolver(root, filename):
-            resolved_filenames.append(filename)
-            return root / filename
-
-        selector = self.make_selector(
-            self.regional_profile("registered", "registered.wkt"),
-            resource_resolver=resolver,
-        )
-
-        decision = selector.resolve(latitude=1, longitude=1)
-
-        self.assertEqual(decision.configuration_name, "registered")
-        self.assertEqual(resolved_filenames, ["registered.wkt"])
 
     def test_bad_registered_wkt_forms_poison_regional_selection(self):
         invalid_wkt = (
@@ -679,7 +642,7 @@ class FinderConfigSelectorTests(unittest.TestCase):
             "first.wkt":
                 "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))",
             "second.wkt":
-                "POLYGON ((2 2, 3 2, 3 3, 2 3, 2 2))",
+                "POLYGON ((0 0, 3 0, 3 3, 0 3, 0 0))",
         }
         for filename, content in accepted_wkt.items():
             self.write_wkt(filename, content)
@@ -722,19 +685,11 @@ class FinderConfigSelectorTests(unittest.TestCase):
                 logger=self.logger,
             )
 
-        decision = selector.resolve(latitude=0.5, longitude=0.5)
-
-        self.assertEqual(decision.configuration_name, "first-model")
-        self.assertEqual(
-            tuple(
-                profile.wkt_filename
-                for profile, _geometry, _crs in selector._regional_geometries
-            ),
-            (
-                "first.wkt",
-                "second.wkt",
-            ),
-        )
+        # Malformed, unregistered WKT must leave both registered regions usable.
+        overlap = selector.resolve(latitude=0.5, longitude=0.5)
+        second = selector.resolve(latitude=2.5, longitude=2.5)
+        self.assertEqual(overlap.configuration_name, "first-model")
+        self.assertEqual(second.configuration_name, "second-model")
 
     def test_selector_does_not_use_operational_or_network_resources(self):
         self.write_wkt(

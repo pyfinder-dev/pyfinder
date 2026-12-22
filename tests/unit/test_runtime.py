@@ -183,45 +183,6 @@ class RuntimeContextTests(unittest.TestCase):
                 self.assertEqual(context.operational_database_path, root / "state/playbacks/20320405T060708.901234Z/scheduled_queries.sqlite3")
                 self.assertEqual(context.work_root, root / "playbacks")
 
-    def test_log_destination_validation_matches_each_workflow(self):
-        expected_attributes = {
-            "continuous": (
-                "process_log_path",
-                "listener_log_path",
-                "scheduler_log_path",
-                "paramws_log_path",
-            ),
-            "playback": (
-                "process_log_path",
-                "scheduler_log_path",
-                "paramws_log_path",
-            ),
-        }
-        original_validation = runtime._validate_log_destination
-
-        for workflow, attributes in expected_attributes.items():
-            with self.subTest(workflow=workflow):
-                observed_paths = []
-
-                def record_validation(path):
-                    observed_paths.append(path)
-                    original_validation(path)
-
-                with mock.patch.object(
-                    runtime,
-                    "_validate_log_destination",
-                    side_effect=record_validation,
-                ):
-                    context = self.context(
-                        workflow,
-                        name="validation-{0}".format(workflow),
-                    )
-
-                self.assertEqual(
-                    observed_paths,
-                    [getattr(context, attribute) for attribute in attributes],
-                )
-
     def test_separate_experimental_commands_get_separate_trigger_directories(self):
         first = self.context("playback", name="shared")
         second = self.context(
@@ -358,42 +319,50 @@ class RuntimeContextTests(unittest.TestCase):
             "build_runtime_context",
             autospec=True,
         ) as builder:
-            with self.assertRaisesRegex(
-                runtime.RuntimeBootstrapError,
-                "ParamWS was imported before runtime bootstrap",
-            ):
+            with self.assertRaises(runtime.RuntimeBootstrapError) as raised:
                 runtime.bootstrap_process(
                     "continuous",
                     service_root=service_root,
                 )
 
+            self.assertIn("paramws", str(raised.exception).lower())
             builder.assert_not_called()
             self.assertEqual(os.environ["PARAMWS_LOG_FILE"], original_value)
 
-    def test_unwritable_paramws_destination_fails_before_import(self):
-        service_root = self.service_root("unwritable")
+    def assert_log_failure_stops_startup(self, workflow, filename):
+        case = f"{workflow}-{filename}"
+        service_root = self.service_root(case)
+        outside_directory = self.temporary_root / f"{case}-outside"
+        home_directory = self.temporary_root / f"{case}-home"
+        outside_directory.mkdir()
+        home_directory.mkdir()
         importer = mock.Mock()
-        arguments = cli.build_parser().parse_args(["continuous"])
+        arguments = cli.build_parser().parse_args([workflow])
+        previous_paramws_log = "/previous/paramws.log"
+        log_directory = (
+            "continuous" if workflow == "continuous"
+            else "playbacks/20320405T060708.901234Z"
+        )
+        failing_path = service_root / "logs" / log_directory / filename
         original_open = Path.open
 
-        def reject_paramws(path, *args, **kwargs):
-            if path.name == "paramws.log":
+        # Playback reserves a fresh directory at startup. Deny only this
+        # destination, independently of which log file opens first.
+        def deny_one_log(path, *args, **kwargs):
+            if path == failing_path:
                 raise PermissionError("write denied")
             return original_open(path, *args, **kwargs)
 
-        with without_paramws_modules(), mock.patch.object(
-            Path,
-            "open",
-            autospec=True,
-            side_effect=reject_paramws,
-        ), mock.patch.dict(
-            os.environ,
-            {"PARAMWS_LOG_FILE": "/conflicting/location.log"},
+        with (
+            without_paramws_modules(),
+            current_directory(outside_directory),
+            mock.patch.object(Path, "open", deny_one_log),
+            mock.patch.dict(os.environ, {
+                "HOME": str(home_directory),
+                "PARAMWS_LOG_FILE": previous_paramws_log,
+            }),
         ):
-            with self.assertRaisesRegex(
-                runtime.RuntimeBootstrapError,
-                "required log destination is unusable",
-            ):
+            with self.assertRaises(runtime.RuntimeBootstrapError) as raised:
                 cli.dispatch(
                     arguments,
                     bootstrap=lambda workflow: runtime.bootstrap_process(
@@ -404,122 +373,28 @@ class RuntimeContextTests(unittest.TestCase):
                     importer=importer,
                 )
 
-            self.assertEqual(
-                os.environ["PARAMWS_LOG_FILE"],
-                "/conflicting/location.log",
-            )
+            self.assertIsInstance(raised.exception.__cause__, PermissionError)
+            self.assertIn(str(failing_path), str(raised.exception))
+            self.assertEqual(os.environ["PARAMWS_LOG_FILE"], previous_paramws_log)
+
         importer.assert_not_called()
+        self.assertEqual(tuple(outside_directory.iterdir()), ())
+        self.assertEqual(tuple(home_directory.iterdir()), ())
+
+    def test_unwritable_paramws_destination_fails_before_import(self):
+        for workflow in ("continuous", "playback"):
+            with self.subTest(workflow=workflow):
+                self.assert_log_failure_stops_startup(workflow, "paramws.log")
 
     def test_continuous_component_log_failure_stops_before_import(self):
-        service_root = self.service_root("continuous-log-failure")
-        process_directory = service_root / "logs/continuous"
-        process_directory.mkdir()
-        failing_path = process_directory / "followupscheduler.log"
-        failing_path.mkdir()
-        outside_directory = self.temporary_root / "continuous-outside"
-        home_directory = self.temporary_root / "continuous-home"
-        outside_directory.mkdir()
-        home_directory.mkdir()
-        workflow_callable = mock.Mock()
-        importer = mock.Mock(
-            return_value=SimpleNamespace(start_services=workflow_callable)
-        )
-        arguments = cli.build_parser().parse_args(["continuous"])
-        previous_paramws_log = "/previous/paramws.log"
-
-        with without_paramws_modules(), current_directory(
-            outside_directory
-        ), mock.patch.dict(
-            os.environ,
-            {
-                "HOME": str(home_directory),
-                "PARAMWS_LOG_FILE": previous_paramws_log,
-            },
-        ):
-            with self.assertRaises(runtime.RuntimeBootstrapError) as raised:
-                cli.dispatch(
-                    arguments,
-                    bootstrap=lambda workflow: runtime.bootstrap_process(
-                        workflow,
-                        service_root=service_root,
-                        clock=lambda: self.clock_time,
-                    ),
-                    importer=importer,
-                )
-
-            self.assertIn(str(failing_path), str(raised.exception))
-            self.assertEqual(
-                os.environ["PARAMWS_LOG_FILE"],
-                previous_paramws_log,
-            )
-
-        importer.assert_not_called()
-        workflow_callable.assert_not_called()
-        self.assertFalse((process_directory / "paramws.log").exists())
-        self.assertEqual(tuple(outside_directory.iterdir()), ())
-        self.assertEqual(tuple(home_directory.iterdir()), ())
-        (process_directory / "monitoring.log").unlink()
-        (process_directory / "seismiclistener.log").unlink()
+        for filename in ("monitoring.log", "seismiclistener.log", "followupscheduler.log"):
+            with self.subTest(filename=filename):
+                self.assert_log_failure_stops_startup("continuous", filename)
 
     def test_playback_log_failure_stops_before_import(self):
-        service_root = self.service_root("playback-log-failure")
-        outside_directory = self.temporary_root / "playback-outside"
-        home_directory = self.temporary_root / "playback-home"
-        outside_directory.mkdir()
-        home_directory.mkdir()
-        workflow_callable = mock.Mock()
-        importer = mock.Mock(
-            return_value=SimpleNamespace(run_cli=workflow_callable)
-        )
-        arguments = cli.build_parser().parse_args(["playback"])
-        previous_paramws_log = "/previous/paramws.log"
-        original_probe = runtime._probe_directory_write
-        process_directories = []
-
-        def add_unusable_playback_log(path):
-            original_probe(path)
-            path = Path(path)
-            if path.parent == service_root / "logs/playbacks":
-                (path / "playback.log").mkdir()
-                process_directories.append(path)
-
-        with without_paramws_modules(), current_directory(
-            outside_directory
-        ), mock.patch.object(
-            runtime,
-            "_probe_directory_write",
-            side_effect=add_unusable_playback_log,
-        ), mock.patch.dict(
-            os.environ,
-            {
-                "HOME": str(home_directory),
-                "PARAMWS_LOG_FILE": previous_paramws_log,
-            },
-        ):
-            with self.assertRaises(runtime.RuntimeBootstrapError) as raised:
-                cli.dispatch(
-                    arguments,
-                    bootstrap=lambda workflow: runtime.bootstrap_process(
-                        workflow,
-                        service_root=service_root,
-                        clock=lambda: self.clock_time,
-                    ),
-                    importer=importer,
-                )
-
-            self.assertEqual(len(process_directories), 1)
-            failing_path = process_directories[0] / "playback.log"
-            self.assertIn(str(failing_path), str(raised.exception))
-            self.assertEqual(
-                os.environ["PARAMWS_LOG_FILE"],
-                previous_paramws_log,
-            )
-
-        importer.assert_not_called()
-        workflow_callable.assert_not_called()
-        self.assertFalse((process_directories[0] / "paramws.log").exists())
-        self.assertEqual(tuple(outside_directory.iterdir()), ())
-        self.assertEqual(tuple(home_directory.iterdir()), ())
+        for filename in ("playback.log", "followupscheduler.log"):
+            with self.subTest(filename=filename):
+                self.assert_log_failure_stops_startup("playback", filename)
 
     def test_bootstrap_replaces_conflicting_environment_before_import(self):
         service_root = self.service_root("ordered")

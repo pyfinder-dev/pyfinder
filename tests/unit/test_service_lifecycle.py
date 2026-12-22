@@ -84,7 +84,10 @@ class ContinuousLifecycleTests(unittest.TestCase):
                     start_monitoring.start_services(runtime_context=context)
 
             text = process_log.read_text()
-            self.assertIn("PYFINDER_SHAKEMAP_CONFIGURATION is obsolete and ignored", text)
+            self.assertTrue(any(
+                "WARNING" in line and "PYFINDER_SHAKEMAP_CONFIGURATION" in line
+                for line in text.splitlines()
+            ))
             self.assertNotIn("private-obsolete-value", text)
             scheduler.assert_not_called()
 
@@ -98,12 +101,6 @@ class ContinuousLifecycleTests(unittest.TestCase):
             signal.SIGTERM: object(),
             signal.SIGINT: object(),
         }
-        logger.info.side_effect = lambda message, *args: (
-            events.append("startup-success")
-            if "listener and scheduler started" in message
-            else None
-        )
-
         listener.stop.side_effect = lambda: events.append("listener-stop")
         listener.close.side_effect = lambda: events.append("listener-close")
         scheduler.shutdown.side_effect = lambda: events.append(
@@ -207,7 +204,7 @@ class ContinuousLifecycleTests(unittest.TestCase):
         )
         self.assertLess(
             events.index("listener-thread-start"),
-            events.index("startup-success"),
+            events.index("scheduler-loop"),
         )
         signal_stop = events.index("listener-stop")
         scheduler_stop = events.index("scheduler-shutdown")
@@ -359,7 +356,7 @@ class ContinuousLifecycleTests(unittest.TestCase):
 
         self.assertIs(raised.exception, original_error)
         self.assertTrue(
-            any("listener stop failed" in note for note in raised.exception.__notes__)
+            any(str(cleanup_error) in note for note in raised.exception.__notes__)
         )
         listener.close.assert_called_once_with()
 

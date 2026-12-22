@@ -7,7 +7,8 @@ from http.client import IncompleteRead, BadStatusLine
 import json
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError, URLError
+from urllib.error import URLError
+from urllib.response import addinfourl
 
 from pyfinder.services.shakemap_client import (
     AcceptedJob,
@@ -17,7 +18,6 @@ from pyfinder.services.shakemap_client import (
     ShakeMapProtocolError,
     ShakeMapSubmissionUncertain,
     ShakeMapTransportError,
-    _NoRedirects,
     urllib_transport,
 )
 
@@ -472,26 +472,27 @@ class ShakeMapClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 AcceptedJob("quake-1", value)
 
+    @patch("urllib.request.getproxies", new=lambda: {})
     def test_urllib_transport_does_not_follow_redirects(self):
-        handler = _NoRedirects()
-        for status in (301, 302, 303, 307, 308):
-            self.assertIsNone(
-                handler.redirect_request(None, None, status, "", {}, "https://other")
-            )
+        # Let the real opener decide whether to follow Location. Replace only
+        # the network exchange so a second request is visible and stays offline.
+        url = "http://host/events"
+        for method, body in (("GET", None), ("POST", b"payload")):
+            for status in (301, 302, 303, 307, 308):
+                with self.subTest(method=method, status=status):
+                    response = addinfourl(
+                        BytesIO(b"redirect"), {"location": "/other"}, url, status
+                    )
+                    response.msg = "Redirect"
+                    with patch(
+                        "urllib.request.HTTPHandler.http_open",
+                        side_effect=[response, AssertionError("Followed redirect")],
+                    ) as exchange:
+                        result = urllib_transport(method, url, {}, body, 1.25)
 
-        response = HTTPError(
-            "http://host/events", 302, "redirect", {}, BytesIO(b"redirect")
-        )
-        with patch("pyfinder.services.shakemap_client.build_opener") as opener:
-            opener.return_value.open.side_effect = response
-            result = urllib_transport(
-                "POST", "http://host/events", {}, b"payload", 1.25
-            )
-
-            self.assertEqual(result, (302, b"redirect"))
-            opener.return_value.open.assert_called_once()
-
-            self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 1.25)
+                    self.assertEqual(result, (status, b"redirect"))
+                    exchange.assert_called_once()
+                    self.assertEqual(exchange.call_args.args[0].timeout, 1.25)
 
 
 if __name__ == "__main__":

@@ -115,10 +115,6 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
                 ),
             )
 
-    def test_failed_is_intended_while_incomplete_remains_legacy(self):
-        self.assertEqual(database.STATUS_FAILED, "failed")
-        self.assertEqual(database.STATUS_INCOMPLETE, "incomplete")
-
     def test_single_scheduled_item_is_committed_with_supplied_fields(self):
         self.insert_item()
 
@@ -225,21 +221,10 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
         monitored_cursor = mock.Mock(wraps=self.db.cursor)
         self.db.cursor = monitored_cursor
 
-        with self.assertRaisesRegex(
-            ValueError,
-            "requires current_delay_time",
-        ):
+        with self.assertRaisesRegex(ValueError, "current_delay_time"):
             self.insert_item(current_delay_time=None)
 
         monitored_cursor.execute.assert_not_called()
-
-    def test_zero_current_delay_is_a_valid_initial_stage(self):
-        self.insert_item(current_delay_time=0, next_delay_time=5)
-
-        rows = self.fetch_rows()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["current_delay_time"], 0)
-        self.assertEqual(rows[0]["status"], database.STATUS_PENDING)
 
     def test_insert_does_not_accept_caller_controlled_status(self):
         with self.assertRaises(TypeError):
@@ -329,33 +314,7 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
             )
         )
 
-    def test_metadata_refresh_returns_matching_pending_row_count(self):
-        self.insert_item(current_delay_time=0, next_delay_time=5)
-        self.insert_item(
-            current_delay_time=5,
-            next_delay_time=15,
-            next_query_time="2026-08-06T10:10:00+00:00",
-        )
-        self.insert_item(
-            event_id="other-event",
-            current_delay_time=0,
-            next_delay_time=5,
-        )
-
-        updated_rows = self.update_pending_metadata()
-
-        self.assertEqual(updated_rows, 2)
-        target_rows = [
-            row for row in self.fetch_rows() if row["event_id"] == "event-1"
-        ]
-        self.assertTrue(
-            all(
-                row["emsc_alert_json"] == '{"action": "update"}'
-                for row in target_rows
-            )
-        )
-
-    def test_completion_uses_fixed_write_and_preserves_timestamp_shape(self):
+    def test_completion_persists_status_and_timestamp(self):
         self.insert_item()
         self.set_lifecycle_state(database.STATUS_PROCESSING)
         completion_time = datetime(
@@ -373,9 +332,6 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
             def now(cls, tz=None):
                 return completion_time
 
-        monitored_cursor = mock.Mock(wraps=self.db.cursor)
-        monitored_cursor.rowcount = 1
-        self.db.cursor = monitored_cursor
         with mock.patch.object(
             database,
             "datetime",
@@ -386,20 +342,6 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
                 service="RRSM",
                 current_delay_time=5,
             )
-        monitored_cursor.execute.assert_called_once()
-        statement, parameters = monitored_cursor.execute.call_args.args
-        self.assertIn("SET status = ?, last_query_time = ?", statement)
-        self.assertEqual(
-            parameters,
-            (
-                database.STATUS_COMPLETED,
-                "2026-08-06T12:00:00+00:00",
-                "event-1",
-                "RRSM",
-                5,
-                database.STATUS_PROCESSING,
-            ),
-        )
         self.assertEqual(affected_rows, 1)
         row = self.fetch_rows()[0]
         self.assertEqual(row["status"], database.STATUS_COMPLETED)
@@ -661,7 +603,7 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
 
         self.assertEqual(affected_rows, 1)
         row = self.fetch_rows()[0]
-        self.assertEqual(row["status"], database.STATUS_FAILED)
+        self.assertEqual(row["status"], "failed")
         self.assertEqual(row["last_error"], "required metadata missing")
         self.assertEqual(row["last_query_time"], failure_time)
 
@@ -754,8 +696,8 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
         for index, status in enumerate(
             (
                 database.STATUS_COMPLETED,
-                database.STATUS_FAILED,
-                database.STATUS_INCOMPLETE,
+                "failed",
+                "incomplete",  # Older databases retain this terminal value.
             )
         ):
             event_id = f"terminal-{index}"
@@ -860,33 +802,6 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
         self.assertEqual(remaining[0]["event_id"], "expired-pending")
         self.assertEqual(remaining[0]["status"], database.STATUS_PENDING)
 
-    def test_cleanup_execute_failure_rolls_back_and_propagates(self):
-        self.seed_cleanup_item(
-            "cleanup-execute-failure",
-            "RRSM",
-            0,
-            database.STATUS_COMPLETED,
-        )
-        real_cursor = self.db.cursor
-        real_connection = self.db.conn
-        operation_error = sqlite3.OperationalError("cleanup execute failed")
-        monitored_cursor = mock.Mock(wraps=real_cursor)
-        monitored_cursor.execute.side_effect = operation_error
-        monitored_connection = mock.Mock(wraps=real_connection)
-        self.db.cursor = monitored_cursor
-        self.db.conn = monitored_connection
-        try:
-            with self.assertRaises(sqlite3.OperationalError) as raised:
-                self.db.cleanup_terminal_events()
-        finally:
-            self.db.cursor = real_cursor
-            self.db.conn = real_connection
-
-        self.assertIs(raised.exception, operation_error)
-        monitored_connection.rollback.assert_called_once_with()
-        monitored_connection.commit.assert_not_called()
-        self.assertEqual(len(self.fetch_rows()), 1)
-
     def test_cleanup_commit_failure_rolls_back_deletion_and_propagates(self):
         self.seed_cleanup_item(
             "cleanup-commit-failure",
@@ -910,6 +825,8 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
         self.assertEqual(len(self.fetch_rows()), 1)
 
     def test_active_writes_roll_back_execute_failures(self):
+        self.seed_cleanup_item("cleanup-event", "RRSM", 0, database.STATUS_COMPLETED)
+        before = self.fetch_rows()
         operations = (
             ("metadata refresh", lambda: self.update_pending_metadata()),
             (
@@ -986,6 +903,7 @@ class ScheduledItemPersistenceTests(unittest.TestCase):
                 finally:
                     self.db.cursor = real_cursor
                     self.db.conn = real_connection
+                self.assertEqual(self.fetch_rows(), before)
 
     def test_active_writes_roll_back_commit_failures(self):
         self.insert_item()

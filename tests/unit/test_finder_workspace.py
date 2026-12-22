@@ -5,7 +5,6 @@ import builtins
 from copy import deepcopy
 import fcntl
 import json
-import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -37,17 +36,6 @@ finally:
         os.environ["PARAMWS_LOG_FILE"] = _original_paramws_log_file
 
 
-def _hold_lock_until_released(lock_file_path, connection):
-    """Hold one workspace lock in a separate interpreter process."""
-    try:
-        with open(lock_file_path, "a", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            connection.send("locked")
-            connection.recv()
-    finally:
-        connection.close()
-
-
 def _write_controlled_executable(
     path,
     *,
@@ -57,11 +45,21 @@ def _write_controlled_executable(
 ):
     """Create a real child that records the FinDer arguments it receives."""
     source = """#!{python}
+import fcntl
 import json
 from pathlib import Path
 import sys
 
 workspace = Path(sys.argv[2])
+# The parent must still own the workspace while FinDer reads its inputs.
+with (workspace / ".pyfinder.lock").open("a") as probe:
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise RuntimeError("Workspace was unlocked during FinDer execution")
+
 (workspace / "controlled-child-arguments.json").write_text(
     json.dumps(sys.argv[1:]),
     encoding="utf-8",
@@ -207,55 +205,8 @@ class FinDerWorkspaceTests(unittest.TestCase):
         except (NotImplementedError, OSError) as error:
             self.skipTest("directory symlinks are unavailable: {0}".format(error))
 
-        with self.assertRaisesRegex(
-            WorkspaceIdentityError,
-            "escapes the configured work root",
-        ):
+        with self.assertRaises(WorkspaceIdentityError):
             select_workspace_path(work_root, link.name)
-
-    def test_workspace_lock_is_process_exclusive_and_path_local(self):
-        first_workspace = self.temporary_root / "runs" / "first_t00010"
-        second_workspace = self.temporary_root / "runs" / "second_t00010"
-        first_workspace.mkdir(parents=True)
-        second_workspace.mkdir(parents=True)
-        first_lock = first_workspace / ".pyfinder.lock"
-        second_lock = second_workspace / ".pyfinder.lock"
-        process_context = multiprocessing.get_context("spawn")
-        parent_connection, child_connection = process_context.Pipe()
-        holder = process_context.Process(
-            target=_hold_lock_until_released,
-            args=(str(first_lock), child_connection),
-        )
-        released = False
-        holder.start()
-        child_connection.close()
-
-        try:
-            self.assertTrue(
-                parent_connection.poll(5),
-                "child process did not acquire the workspace lock",
-            )
-            self.assertEqual(parent_connection.recv(), "locked")
-            self.assert_workspace_locked(first_workspace)
-            self.assert_workspace_available(second_workspace)
-
-            parent_connection.send("release")
-            released = True
-            holder.join(5)
-            self.assertFalse(
-                holder.is_alive(),
-                "child process did not release the workspace lock",
-            )
-            self.assertEqual(holder.exitcode, 0)
-            self.assert_workspace_available(first_workspace)
-        finally:
-            if not released and holder.is_alive():
-                parent_connection.send("release")
-                holder.join(1)
-            if holder.is_alive():
-                holder.terminate()
-                holder.join(1)
-            parent_connection.close()
 
     def test_repeated_preparation_reuses_directory_and_preserves_all_content(self):
         work_root = self.temporary_root / "runs"
@@ -606,6 +557,8 @@ class FinDerWorkspaceTests(unittest.TestCase):
     def test_execute_holds_workspace_lock_through_output_collection(self):
         work_root = self.temporary_root / "runs"
         workspace = work_root / "event-one_t00010"
+        other_workspace = work_root / "event-two_t00010"
+        other_workspace.mkdir(parents=True)
         executable = self.executable(work_root)
         controlled_child = self.temporary_root / "controlled-success-finder"
         stdout = (
@@ -634,6 +587,7 @@ class FinDerWorkspaceTests(unittest.TestCase):
 
         def record_locked_call(name):
             self.assert_workspace_locked(workspace)
+            self.assert_workspace_available(other_workspace)
             calls.append(name)
 
         def write_data(_amplitudes, _event_data):

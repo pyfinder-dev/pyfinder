@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from tests.unit.diagnostics import assert_logged, messages
+
 
 # ParamWS configures its package logger during import. Keep that dependency
 # side effect outside the repository when this focused module runs alone.
@@ -103,10 +105,8 @@ class FinDerManagerNormalizedHandoffTests(unittest.TestCase):
     def _exercise(self, *, rrsm_event, esm_event, rrsm_provider,
                   esm_provider, rrsm_records, esm_records, merged_records,
                   expect_execution=True, enabled=None, rrsm_code=200,
-                  esm_code=200, entry_kind=None, event_context=None, scheduled_delay=None):
+                  esm_code=200, entry_kind=None, event_context=None):
         manager = self._manager()
-        if scheduled_delay is not None:
-            manager.metadata["current_delay"] = scheduled_delay
         if enabled is not None:
             manager.configuration["general"]["services-enabled"] = enabled
         if entry_kind is not None:
@@ -203,9 +203,10 @@ class FinDerManagerNormalizedHandoffTests(unittest.TestCase):
             "executable": executable,
         }
 
-    @staticmethod
-    def _messages(log_method):
-        return [str(call.args[0]) for call in log_method.call_args_list]
+    def assert_empty_provider(self, observed, service):
+        manager = observed["manager"]
+        self.assertEqual(manager.metadata["provider_outcomes"][service]["normalized_count"], 0)
+        assert_logged(manager.logger.error, service, self.event_id)
 
     def _assert_mapping_merger(self, observed):
         mapping = observed["manager"].available_results
@@ -285,12 +286,7 @@ class FinDerManagerNormalizedHandoffTests(unittest.TestCase):
             merged_records=merged_records,
         )
 
-        errors = self._messages(observed["manager"].logger.error)
-        self.assertTrue(any(
-            "ESM" in message
-            and "zero usable normalized observations" in message
-            for message in errors
-        ), errors)
+        self.assert_empty_provider(observed, ESM_SHAKEMAP_SERVICE)
         self._assert_mapping_merger(observed)
         observed["executable"].execute.assert_called_once_with(
             event_data=observed["manager"].event_context,
@@ -325,17 +321,11 @@ class FinDerManagerNormalizedHandoffTests(unittest.TestCase):
             amplitudes=merged_records,
             augmented_event_id="handoff-event_t00000",
         )
-        errors = self._messages(observed["manager"].logger.error)
-        self.assertFalse(any(
-            "ESM" in message
-            and "zero usable normalized observations" in message
-            for message in errors
-        ), errors)
-        self.assertTrue(any(
-            "RRSM" in message
-            and "zero usable normalized observations" in message
-            for message in errors
-        ), errors)
+        self.assert_empty_provider(observed, RRSM_PEAK_MOTION_SERVICE)
+        for error in messages(observed["manager"].logger.error):
+            self.assertNotIn(ESM_SHAKEMAP_SERVICE, error)
+        outcomes = observed["manager"].metadata["provider_outcomes"]
+        self.assertEqual(outcomes[ESM_SHAKEMAP_SERVICE]["normalized_count"], 1)
 
     def test_absent_rrsm_records_invalid_outcome_and_esm_reaches_finder(self):
         esm_event = _EventModel("esm")
@@ -401,22 +391,8 @@ class FinDerManagerNormalizedHandoffTests(unittest.TestCase):
             for outcome in outcomes.values()
         ))
 
-        errors = self._messages(observed["manager"].logger.error)
-        self.assertTrue(any(
-            "ESM" in message
-            and "zero usable normalized observations" in message
-            for message in errors
-        ), errors)
-        self.assertTrue(any(
-            "RRSM" in message
-            and "zero usable normalized observations" in message
-            for message in errors
-        ), errors)
-        self.assertTrue(any(
-            "All normalized observation sources" in message
-            and "zero usable records" in message
-            for message in errors
-        ), errors)
+        for service in outcomes:
+            assert_logged(observed["manager"].logger.error, service, self.event_id)
 
     def test_absent_esm_result_is_empty_with_invalid_result_outcome(self):
         rrsm_event = _EventModel("rrsm")
@@ -544,20 +520,6 @@ class FinDerManagerNormalizedHandoffTests(unittest.TestCase):
         self.assertIs(
             merger_type.return_value.merge.call_args.args[0],
             available_results,
-        )
-
-    def test_provider_backed_followup_preserves_nominal_workspace_identity(self):
-        rrsm_provider, esm_provider = self._provider_models()
-        observed = self._exercise(
-            rrsm_event=_EventModel("rrsm"), esm_event=_EventModel("esm"),
-            rrsm_provider=rrsm_provider, esm_provider=esm_provider,
-            rrsm_records=[{"source": "RRSM"}], esm_records=[{"source": "ESM"}],
-            merged_records=[{"source": "ESM"}], scheduled_delay=60,
-            entry_kind=findermanager.FinDerManager.ON_DEMAND,
-        )
-        self.assertEqual(
-            observed["executable"].execute.call_args.kwargs["augmented_event_id"],
-            "handoff-event_t00060",
         )
 
     def test_alert_and_on_demand_entries_use_the_same_mapping_handoff(self):

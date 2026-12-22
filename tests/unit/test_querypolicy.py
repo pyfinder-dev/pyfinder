@@ -85,29 +85,15 @@ class QueryPolicyValidationTests(unittest.TestCase):
                 self.assertEqual(policy.service_name, expected_service)
                 self.assertEqual(policy.QUERY_SCHEDULE_MINUTES, [])
 
-    def test_explicit_registry_construction_preserves_keys_and_types(self):
+    def test_registry_assigns_the_active_schedule_only_to_rrsm(self):
         policies = querypolicy.build_service_policies()
+        expected = {"RRSM": EXPECTED_RRSM_SCHEDULE, "ESM": [], "EMSC": []}
 
-        self.assertEqual(
-            list(policies),
-            ["RRSM", "ESM", "EMSC"],
-        )
-        self.assertIsInstance(
-            policies["RRSM"],
-            querypolicy.RRSMQueryPolicy,
-        )
-        self.assertIsInstance(
-            policies["ESM"],
-            querypolicy.ESMQueryPolicy,
-        )
-        self.assertIsInstance(
-            policies["EMSC"],
-            querypolicy.EMSCQueryPolicy,
-        )
-
-        repeated = querypolicy.build_service_policies()
-        for service in policies:
-            self.assertIsNot(policies[service], repeated[service])
+        self.assertEqual(set(policies), set(expected))
+        for service, schedule in expected.items():
+            with self.subTest(service=service):
+                self.assertEqual(policies[service].service_name, service)
+                self.assertEqual(policies[service].QUERY_SCHEDULE_MINUTES, schedule)
 
     def test_rrsm_retry_rule_remains_unchanged(self):
         policy = querypolicy.RRSMQueryPolicy()

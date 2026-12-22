@@ -10,6 +10,7 @@ import os
 import subprocess
 import json
 from datetime import datetime
+from pathlib import Path
 from pyfinder.utils import customlogger
 from pyfinder import finderexechelpers
 from pyfinder.finderutils import (FinderChannelList, FinderChannel,
@@ -706,6 +707,28 @@ class FinDerExecutable(object):
 
         # Publish only the complete processed view with its complete raw view.
         self.finder_solution = processed_solution
+
+        # Both amplitude views use this exact event and rupture. Copy the
+        # original files before releasing the workspace lock. FinDer names
+        # its processed channels data_0, just like the invocation input.
+        capture_outputs = getattr(self, "output_evidence_callback", None)
+        if capture_outputs is not None:
+            try:
+                output_root = (Path(self.working_directory) / "temp_data").resolve()
+                if not Path(event_output_folder).resolve().is_relative_to(output_root):
+                    raise ValueError("FinDer evidence is outside the workspace")
+                capture_outputs({
+                    "core_info_0": event_file,
+                    "finder_rupture_list_0": rupture_file,
+                    "finder-data_0": finder_channels_file,
+                })
+            except Exception as exc:
+                # A notification failure must never re-run the calculation.
+                self.logger.error(
+                    "Could not retain FinDer output attachments (%s). "
+                    "The calculated solution remains available.",
+                    type(exc).__name__,
+                )
         self.logger.info("A FinDer solution with raw amplitudes are stored in the FinderSolution object.")
 
         # Log the FinDer solution

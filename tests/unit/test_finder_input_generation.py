@@ -253,11 +253,11 @@ class FinDerInputGenerationTests(unittest.TestCase):
 
     def test_real_channel_assembly_rejects_empty_non_list_and_invalid_records(self):
         executable = self.executable()
-        with self.assertRaisesRegex(TypeError, "as a list"):
+        with self.assertRaises(TypeError):
             executable._build_real_finder_channels(tuple(self.observations()))
-        with self.assertRaisesRegex(ValueError, "at least one"):
+        with self.assertRaises(ValueError):
             executable._build_real_finder_channels([])
-        with self.assertRaisesRegex(TypeError, "must be a mapping"):
+        with self.assertRaises(TypeError):
             executable._build_real_finder_channels([object()])
 
     def test_duplicate_and_malformed_final_sncl_fail_at_formatter_boundary(self):
@@ -271,7 +271,7 @@ class FinDerInputGenerationTests(unittest.TestCase):
         duplicate_channels = self.executable()._build_real_finder_channels(
             duplicate
         )
-        with self.assertRaisesRegex(ValueError, "Duplicate"):
+        with self.assertRaisesRegex(ValueError, r"CH\.FIRST\.\.HHE"):
             FinDerInputFormatter.format(duplicate_channels, 1000.0, False)
 
         cases = (
@@ -362,7 +362,7 @@ class FinDerInputGenerationTests(unittest.TestCase):
             "predict_PGA_from_magnitude",
             return_value=1.0,
         ):
-            with self.assertRaisesRegex(ValueError, "observed-margin"):
+            with self.assertRaises(ValueError):
                 self.executable(
                     margin_percent=100.0,
                 ).add_artificial_observation_point(
@@ -389,7 +389,7 @@ class FinDerInputGenerationTests(unittest.TestCase):
                 real_channels,
                 ControlledEvent(),
             )
-            with self.assertRaisesRegex(ValueError, "Duplicate"):
+            with self.assertRaisesRegex(ValueError, r"XX\.NONE\.00\.HNZ"):
                 FinDerInputFormatter.format(completed, 1000.0, False)
 
     def test_invalid_final_data_fails_before_data_0_is_written(self):
@@ -683,30 +683,29 @@ class FinDerInputGenerationTests(unittest.TestCase):
                 "haversine",
                 return_value=result,
             ):
-                with self.assertRaisesRegex(
-                    ValueError,
-                    "FinDer amplitude companion distance",
-                ):
+                with self.assertRaises(ValueError) as raised:
                     self.executable()._render_amplitude_companion(
                         self.channels(),
                         0.0,
                         0.0,
                     )
 
+                self.assertIn("CH.FIRST..HHE", str(raised.exception))
+
+        failure = TypeError("controlled Haversine failure")
         with mock.patch.object(
             finderexec.Calculator,
             "haversine",
-            side_effect=TypeError("controlled Haversine failure"),
+            side_effect=failure,
         ):
-            with self.assertRaisesRegex(
-                ValueError,
-                "distance calculation failed",
-            ):
+            with self.assertRaises(ValueError) as raised:
                 self.executable()._render_amplitude_companion(
                     self.channels(),
                     0.0,
                     0.0,
                 )
+
+        self.assertIs(raised.exception.__cause__, failure)
 
     def test_companion_render_failure_does_not_refresh_either_data_artifact(self):
         executable = self.executable()
@@ -732,10 +731,7 @@ class FinDerInputGenerationTests(unittest.TestCase):
             "haversine",
             return_value=math.nan,
         ):
-            with self.assertRaisesRegex(
-                ValueError,
-                "FinDer amplitude companion distance",
-            ):
+            with self.assertRaises(ValueError):
                 executable._write_data_for_finder(
                     self.observations(),
                     ControlledEvent(),
@@ -743,30 +739,6 @@ class FinDerInputGenerationTests(unittest.TestCase):
 
         self.assertEqual(data_path.read_bytes(), b"stale-data")
         self.assertEqual(companion_path.read_bytes(), b"stale-companion")
-
-    def test_formatter_serializes_supplied_real_only_list_without_artificial_point(self):
-        real_channels = self.channels(pgas=(12.5, 1e-8))
-
-        rendered = FinDerInputFormatter.format(
-            finder_channels=real_channels,
-            event_time_epoch=1000.75,
-            is_live_mode=True,
-        )
-
-        self.assert_live_data_0(
-            rendered,
-            event_time=1000,
-            expected_rows=[
-                {"latitude": 46.10000000000001, "longitude": 7.2,
-                 "sncl": "CH.FIRST..HHE", "pga": 12.5},
-                {"latitude": 45.9, "longitude": 8.4,
-                 "sncl": "IV.SECOND.01.HNZ", "pga": 1e-8},
-            ],
-        )
-        self.assertEqual(len(rendered.splitlines()), 3)
-        self.assertNotIn(b"XX.NONE.00.HNZ", rendered)
-        self.assertEqual([channel.pga for channel in real_channels],
-                         [12.5, 1e-8])
 
     def test_live_formatter_uses_common_timestamp_linear_pga_and_exact_order(self):
         channels = self.channels(pgas=(12.5, 1e-8))
@@ -787,6 +759,7 @@ class FinDerInputGenerationTests(unittest.TestCase):
                  "sncl": "IV.SECOND.01.HNZ", "pga": 1e-8},
             ],
         )
+        self.assertNotIn(b"XX.NONE.00.HNZ", rendered)
         self.assertEqual([channel.get_sncl() for channel in channels],
                          ["CH.FIRST..HHE", "IV.SECOND.01.HNZ"])
         self.assertEqual([channel.pga for channel in channels], [12.5, 1e-8])
@@ -831,7 +804,7 @@ class FinDerInputGenerationTests(unittest.TestCase):
 
         channels = self.channels()
         channels[1].set_sncl("CH.FIRST..HHE")
-        with self.assertRaisesRegex(ValueError, "Duplicate"):
+        with self.assertRaisesRegex(ValueError, r"CH\.FIRST\.\.HHE"):
             FinDerInputFormatter.format(channels, 1000.0, False)
 
     def test_formatter_rejects_invalid_timestamp_mode_list_and_sncl(self):

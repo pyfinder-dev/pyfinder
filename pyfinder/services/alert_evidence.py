@@ -7,6 +7,47 @@ from pathlib import Path
 import shutil
 import tempfile
 
+from pyfinder.pyfinderconfig import SHIPPED_SERVICE_PRIORITY
+
+
+def before_collection(configuration):
+    """No provider request was made for this update. Keep disabled rows distinct."""
+    enabled = configuration.get("general", {}).get("services-enabled")
+    return {
+        "collection_started": False,
+        "service_summary": {
+            key: {
+                "status": "disabled" if isinstance(enabled, list) and key not in enabled else "not_contacted",
+                "normalized_count": None,
+                "status_code": None,
+            }
+            for key in SHIPPED_SERVICE_PRIORITY
+        },
+    }
+
+
+def provider_summary(outcome, *, enabled=True, normalized=True):
+    """Report usable observations separately from the aggregate HTTP result.
+
+    An unprocessed provider starts with a zero count. Only show that count
+    once normalization has run. A partial response can still supply data.
+    """
+    code = outcome.get("status_code")
+    if not isinstance(code, int) or not 100 <= code <= 599:
+        code = None
+    count = outcome.get("normalized_count") if normalized else None
+    if not enabled:
+        status = "disabled"
+    elif outcome.get("failure_kind"):
+        status = "failed"
+    elif count is None:
+        status = "unavailable"
+    elif count == 0:
+        status = "empty" if code == 200 else "failed"
+    else:
+        status = "success" if code == 200 else "partial"
+    return {"status": status, "normalized_count": count, "status_code": code}
+
 
 def identity(contents):
     return {"sha256": hashlib.sha256(contents).hexdigest(), "size_bytes": len(contents)}
@@ -92,12 +133,19 @@ class EvidenceStore:
 
     def capture_finder(self, execution_id, files):
         """Called synchronously while the FinDer workspace lock is still held."""
-        kind = "finder-summary" if set(files) == {"finder-summary.json"} else "finder"
+        # Inputs are published before FinDer runs. Its output and selected
+        # solution arrive later and must never overwrite that first snapshot.
+        if "core_info_0" in files:
+            kind = "finder-output"
+        elif "finder-summary.json" in files:
+            kind = "finder-summary"
+        else:
+            kind = "finder"
         return self.publish(
             kind + ":" + execution_id,
             {name: value if isinstance(value, bytes) else read_regular(value)
              for name, value in files.items()},
-            {"execution_id": execution_id, "kind": "finder-input" if kind == "finder" else "finder-summary"},
+            {"execution_id": execution_id, "kind": "finder-input" if kind == "finder" else kind},
         )
 
     def capture_shakemap(self, record):

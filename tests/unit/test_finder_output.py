@@ -1,6 +1,8 @@
 """Offline tests for FinDer output parsing and solution exposure."""
 
 import atexit
+import fcntl
+import json
 from pathlib import Path
 import os
 import tempfile
@@ -25,6 +27,8 @@ try:
         read_finder_channels_from_file,
     )
     from pyfinder.pyfinderconfig import ESM_SHAKEMAP_SERVICE
+    from pyfinder.services.alert_delivery import AlertService
+    from pyfinder.services.alert_evidence import EvidenceStore
 finally:
     if _original_paramws_log_file is None:
         os.environ.pop("PARAMWS_LOG_FILE", None)
@@ -126,6 +130,25 @@ class FinDerOutputTests(unittest.TestCase):
         )
         return output_directory
 
+    def manager_configuration(self):
+        return {
+            "shakemap": {},
+            "general": {
+                "services-enabled": [ESM_SHAKEMAP_SERVICE],
+                "services-priority": [ESM_SHAKEMAP_SERVICE],
+            },
+            "finder-executable": {
+                "finder-temp-data-dir": (
+                    "{FINDER_RUN_DIR}/temp_data"
+                ),
+                "finder-temp-dir": "{FINDER_RUN_DIR}/temp",
+                "finder-live-mode": False,
+                "artificial-point-margin-percent": 1.0,
+                "path": "/not-executed/finder_run",
+                "output-root-folder": str(self.temporary_root.resolve()),
+            },
+        }
+
     def run_manager_with_solution(self, solution):
         """Cross the normal manager executable branch with controlled inputs."""
         workspace = self.temporary_root / "manager-workspace"
@@ -139,27 +162,13 @@ class FinDerOutputTests(unittest.TestCase):
         )
         data_path.write_bytes(original_data)
 
-        logger = mock.Mock()
         manager = findermanager.FinDerManager.for_on_demand(
             options={"use_library": False},
-            configuration={
-                "general": {
-                    "services-enabled": [ESM_SHAKEMAP_SERVICE],
-                    "services-priority": [ESM_SHAKEMAP_SERVICE],
-                },
-                "finder-executable": {
-                    "finder-temp-data-dir": (
-                        "{FINDER_RUN_DIR}/temp_data"
-                    ),
-                    "finder-temp-dir": "{FINDER_RUN_DIR}/temp",
-                    "finder-live-mode": False,
-                },
-            },
+            configuration=self.manager_configuration(),
             finder_configuration_name="controlled",
             finder_configuration={"DATA_FOLDER": "unused"},
-            logger=logger,
+            logger=mock.Mock(),
         )
-
         event_context = ControlledManagerEvent()
         outcome = manager._new_provider_outcome()
         outcome["status_code"] = 200
@@ -201,7 +210,7 @@ class FinDerOutputTests(unittest.TestCase):
             "data_path": data_path,
             "executable": executable,
             "finder_event_id": finder_event_id,
-            "logger": logger,
+            "logger": manager.logger,
             "manager": manager,
             "original_data": original_data,
             "result": result,
@@ -246,6 +255,7 @@ class FinDerOutputTests(unittest.TestCase):
 
     def test_zero_valid_processed_channels_exposes_logged_none(self):
         executable = self.executable()
+        executable.output_evidence_callback = mock.Mock()
         output_directory = self.write_valid_outputs(executable)
         (output_directory / "data_0").write_text(
             "# controlled header\nmalformed row\n",
@@ -255,6 +265,101 @@ class FinDerOutputTests(unittest.TestCase):
         executable._collect_finder_output(event_id="controlled-event")
 
         self.assert_logged_no_solution(executable)
+        executable.output_evidence_callback.assert_not_called()
+
+    def test_scheduled_email_retains_locked_finder_inputs_and_outputs(self):
+        from tests.unit.test_alert_boundaries import settings, single_attempt_attachments
+        from tests.unit.test_scheduler import (
+            DELAY, EVENT_ID, ImmediateExecutor, make_scheduler, make_tracker,
+        )
+
+        root = self.temporary_root.resolve()
+        smtp = mock.Mock()
+        smtp.return_value.send_message.return_value = {}
+        store = EvidenceStore(root / "evidence", root / "native")
+        alert = AlertService(root / "workflow.sqlite", store, settings(), smtp_factory=smtp)
+        self.addCleanup(alert.close)
+        tracker = make_tracker()
+        tracker.get_execution_id.return_value = "scheduled-attempt"
+        scheduler = make_scheduler(tracker, ImmediateExecutor(), findermanager.FinDerManager)
+        scheduler.configuration = self.manager_configuration()
+        scheduler.shakemap_notifier = alert
+        originals = {}
+
+        def native(executable):
+            # Only the native process is simulated inside the executable.
+            executable.finder_event_id = "controlled-finder-id"
+            workspace = Path(executable.working_directory)
+            # Both inputs must already be retained before native execution.
+            evidence = store.load("finder:scheduled-attempt")
+            for name in ("data_0", "pyfinder_amplitudes_to_Finder.txt"):
+                originals[name] = (workspace / name).read_bytes()
+                self.assertEqual((Path(evidence["directory"]) / name).read_bytes(), originals[name])
+            folder = self.write_valid_outputs(executable)
+            for name in ("core_info_0", "finder_rupture_list_0", "data_0"):
+                key = "finder-data_0" if name == "data_0" else name
+                originals[key] = (folder / name).read_bytes()
+
+        capture_finder = alert.capture_finder
+
+        def capture(execution_id, files):
+            if "data_0" in files or "core_info_0" in files:
+                workspace = root / f"{EVENT_ID}_t{DELAY:05d}"
+                with (workspace / ".pyfinder.lock").open("a") as probe:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return capture_finder(execution_id, files)
+
+        station = {
+            "network": "CH", "station": "RAW", "location": "00", "channel": "HNZ",
+            "latitude": 45.8, "longitude": 7.1, "pga": 3.5, "source": "ESM",
+        }
+        with (
+            mock.patch.object(findermanager, "ESMShakeMapClient") as esm,
+            mock.patch.object(alert, "capture_finder", capture),
+            mock.patch.object(findermanager.FinDerManager, "_normalize_provider", return_value=[station]),
+            mock.patch.object(finderexec.FinDerExecutable, "_check_finder_executable"),
+            mock.patch.object(finderexec.FinDerExecutable, "_run_finder", native),
+        ):
+            esm.return_value.query.return_value = (
+                200, None, {"station_amplitudes": object()},
+            )
+            scheduler.run_once()
+
+        tracker.mark_completed.assert_called_once()
+        alert.drain_pending()
+        smtp.return_value.send_message.assert_called_once()
+        message = smtp.return_value.send_message.call_args.args[0]
+        attachments = single_attempt_attachments(message)
+        report = json.loads(attachments.pop("calculation-report.json"))
+        self.assertEqual(report["finder_solution"]["magnitude"], 5.2)
+        summary = report["event_context"]["service_summary"]
+        self.assertEqual(summary[ESM_SHAKEMAP_SERVICE]["normalized_count"], 1)
+        # Input and processed data share the same native filename.
+        for name, data in originals.items():
+            self.assertIn(name, attachments)
+            self.assertEqual(attachments[name], data, name)
+
+    def test_output_capture_failure_preserves_the_solution(self):
+        executable = self.executable()
+        self.write_valid_outputs(executable)
+        executable.output_evidence_callback = mock.Mock(side_effect=OSError("full"))
+
+        executable._collect_finder_output(event_id="controlled-event")
+
+        self.assertIsNotNone(executable.get_finder_solution_object())
+        executable.logger.error.assert_called()
+
+    def test_output_capture_does_not_attach_files_from_another_workspace(self):
+        executable = self.executable()
+        executable.finder_event_id = str(self.temporary_root / "other-run")
+        self.write_valid_outputs(executable)
+        executable.output_evidence_callback = mock.Mock()
+
+        executable._collect_finder_output(event_id="controlled-event")
+
+        executable.output_evidence_callback.assert_not_called()
+        executable.logger.error.assert_called()
 
     def test_missing_and_unparseable_event_output_expose_logged_none(self):
         cases = (

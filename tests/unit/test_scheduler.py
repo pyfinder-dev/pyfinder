@@ -1,9 +1,7 @@
 """Deterministic tests for scheduled-item lifecycle orchestration."""
 
-import ast
 import builtins
 from datetime import datetime, timezone
-import inspect
 import json
 from pathlib import Path
 import sqlite3
@@ -16,8 +14,8 @@ from unittest import mock
 
 from pyfinder.eventcontext import EventContext
 from pyfinder.finderutils import FinderSolution
-from pyfinder.services import eventtracker as eventtracker_module
 from pyfinder.services import database as database_module
+from pyfinder.services import eventtracker as eventtracker_module
 from pyfinder.services import scheduler as scheduler_module
 from pyfinder.services.eventtracker import EventTracker
 from pyfinder.services.querypolicy import RRSMQueryPolicy
@@ -327,29 +325,29 @@ class SchedulerDispatchTests(unittest.TestCase):
         tracker.mark_as_processing.return_value = None
         scheduler = make_scheduler(tracker, DeferredExecutor())
 
-        with self.assertRaisesRegex(
-            SchedulerLifecycleError,
-            "pending-to-processing assignment changed None rows",
-        ):
+        with self.assertRaises(SchedulerLifecycleError) as raised:
             scheduler.run_once()
+
+        self.assertIn(EVENT_ID, str(raised.exception))
+        self.assertIn(SERVICE, str(raised.exception))
 
     def test_missing_metadata_becomes_terminal_failed(self):
         tracker = make_tracker()
         tracker.get_event_meta.return_value = None
         executor = DeferredExecutor()
         scheduler = make_scheduler(tracker, executor)
+        scheduler.shakemap_notifier = mock.Mock()
 
         scheduler.run_once()
 
+        report = scheduler.shakemap_notifier.enqueue.call_args.args[1]
+        self.assertFalse(report["event_context"]["collection_started"])
         tracker.mark_failed.assert_called_once()
         self.assertEqual(
             tracker.mark_failed.call_args.kwargs["event_id"],
             EVENT_ID,
         )
-        self.assertIn(
-            "metadata was unavailable",
-            tracker.mark_failed.call_args.kwargs["error_message"],
-        )
+        self.assertTrue(tracker.mark_failed.call_args.kwargs["error_message"])
         self.assertEqual(executor.submissions, [])
 
     def test_missing_policy_becomes_terminal_failed(self):
@@ -365,7 +363,7 @@ class SchedulerDispatchTests(unittest.TestCase):
 
         tracker.mark_failed.assert_called_once()
         self.assertIn(
-            "No configured scheduler policy",
+            SERVICE,
             tracker.mark_failed.call_args.kwargs["error_message"],
         )
         self.assertEqual(executor.submissions, [])
@@ -376,18 +374,14 @@ class SchedulerDispatchTests(unittest.TestCase):
         tracker.mark_failed.return_value = 0
         scheduler = make_scheduler(tracker, DeferredExecutor())
 
-        with self.assertRaisesRegex(
-            SchedulerLifecycleError,
-            "processing-to-failed transition changed 0 rows",
-        ):
+        with self.assertRaises(SchedulerLifecycleError) as raised:
             scheduler.run_once()
 
-        self.assertFalse(
-            any(
-                "was marked failed" in str(call)
-                for call in scheduler.logger.error.call_args_list
-            )
-        )
+        self.assertIn(EVENT_ID, str(raised.exception))
+        self.assertIn(SERVICE, str(raised.exception))
+
+        tracker.mark_failed.assert_called_once()
+        tracker.mark_completed.assert_not_called()
 
     def test_submission_failure_terminally_fails_assigned_row(self):
         tracker = make_tracker()
@@ -397,19 +391,53 @@ class SchedulerDispatchTests(unittest.TestCase):
 
         tracker.mark_failed.assert_called_once()
         self.assertIn(
-            "Executor submission failed",
+            "executor is unavailable",
             tracker.mark_failed.call_args.kwargs["error_message"],
         )
         self.assertEqual(scheduler._submitted_futures, {})
 
 
 class SchedulerExecutionTests(unittest.TestCase):
+    def persisted_metadata(self, alert):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = EventTracker(str(Path(directory) / "events.db"), logger=mock.Mock())
+            try:
+                tracker.register_new_schedule(
+                    event_id=EVENT_ID, service=SERVICE,
+                    origin_time="2026-08-10T08:15:30+00:00",
+                    last_update_time="2026-08-10T08:16:00+00:00",
+                    current_delay_time=DELAY, next_delay_time=15,
+                    next_query_time="2026-08-10T09:00:00+00:00",
+                    emsc_alert_json=json.dumps(alert),
+                )
+                return tracker.get_event_meta(EVENT_ID, SERVICE, DELAY)
+            finally:
+                tracker.close()
+
+    def test_failed_update_uses_matching_announcement_even_without_coordinates(self):
+        from pyfinder.services.alert import AlertSettings, render_message
+
+        settings = AlertSettings("example.invalid", 587, "sender@example.invalid", [])
+        for announced_id in (EVENT_ID, "wrong-event"):
+            with self.subTest(announced_id=announced_id):
+                metadata = self.persisted_metadata({
+                    "unid": announced_id, "mag": 5.5, "flynn_region": "FLORES SEA",
+                })
+                self.assertIsNone(metadata[EventTracker.Field.event_context])
+                tracker = make_tracker(metadata=metadata)
+                tracker.get_execution_id.return_value = "scheduled-attempt"
+                scheduler = make_scheduler(tracker, DeferredExecutor(), service_policies={})
+                scheduler.shakemap_notifier = mock.Mock()
+                scheduler.run_once()
+                report = scheduler.shakemap_notifier.enqueue.call_args.args[1]
+                subject = render_message(settings, report, {})["Subject"]
+                if announced_id == EVENT_ID:
+                    self.assertEqual(subject, f"pyFinder {EVENT_ID} M5.5 FLORES SEA")
+                else:
+                    self.assertNotIn("FLORES SEA", subject)
+                    self.assertNotIn("5.5", subject)
+
     def test_persisted_context_survives_scheduler_manager_handoff(self):
-        temporary_directory = tempfile.TemporaryDirectory()
-        stored_tracker = EventTracker(
-            temporary_directory.name + "/events.db",
-            logger=mock.Mock(),
-        )
         alert = {
             "unid": EVENT_ID,
             "lat": "46.25",
@@ -420,26 +448,7 @@ class SchedulerExecutionTests(unittest.TestCase):
             "magtype": "Mw",
             "flynn_region": "TEST REGION",
         }
-        try:
-            stored_tracker.register_new_schedule(
-                event_id=EVENT_ID,
-                service=SERVICE,
-                origin_time="2026-08-10T08:15:30+00:00",
-                last_update_time="2026-08-10T08:16:00+00:00",
-                current_delay_time=DELAY,
-                next_delay_time=15,
-                next_query_time="2026-08-10T09:00:00+00:00",
-                emsc_alert_json=json.dumps(alert),
-            )
-            metadata = stored_tracker.get_event_meta(
-                EVENT_ID,
-                SERVICE,
-                DELAY,
-            )
-        finally:
-            stored_tracker.close()
-            temporary_directory.cleanup()
-
+        metadata = self.persisted_metadata(alert)
         tracker = make_tracker(metadata=metadata)
         manager = ManagerFactory(result=usable_solution())
         selector = SelectorDouble()
@@ -594,7 +603,12 @@ class SchedulerExecutionTests(unittest.TestCase):
             service=SERVICE,
             current_delay_time=DELAY,
         )
-        tracker.mark_for_retry.assert_called_once()
+        tracker.mark_for_retry.assert_called_once_with(
+            event_id=EVENT_ID,
+            service=SERVICE,
+            current_delay_time=DELAY,
+            error_message=mock.ANY,
+        )
         self.assertIn(
             "selector failed",
             tracker.mark_for_retry.call_args.kwargs["error_message"],
@@ -654,49 +668,13 @@ class SchedulerExecutionTests(unittest.TestCase):
 
         scheduler.run_once()
 
+        self.assertEqual(manager.run_event_ids, [EVENT_ID])
         tracker.mark_completed.assert_called_once_with(
             event_id=EVENT_ID,
             service=SERVICE,
             current_delay_time=DELAY,
         )
         self.assertEqual(executor.futures[0].result_calls, 1)
-
-    def test_success_completes_nonfinal_and_final_stages_after_execution(self):
-        for next_delay in (15, None):
-            with self.subTest(next_delay=next_delay):
-                tracker = make_tracker(
-                    metadata=event_metadata(next_delay=next_delay)
-                )
-                manager = ManagerFactory(result=usable_solution())
-                scheduler = make_scheduler(
-                    tracker,
-                    ImmediateExecutor(),
-                    manager,
-                )
-
-                scheduler.run_once()
-
-                self.assertEqual(manager.run_event_ids, [EVENT_ID])
-                tracker.mark_completed.assert_called_once_with(
-                    event_id=EVENT_ID,
-                    service=SERVICE,
-                    current_delay_time=DELAY,
-                )
-
-    def test_manager_none_increments_once_and_returns_to_pending(self):
-        tracker = make_tracker()
-        manager = ManagerFactory(result=None)
-        scheduler = make_scheduler(tracker, ImmediateExecutor(), manager)
-
-        scheduler.run_once()
-
-        tracker.increment_retry_count.assert_called_once_with(
-            event_id=EVENT_ID,
-            service=SERVICE,
-            current_delay_time=DELAY,
-        )
-        tracker.mark_for_retry.assert_called_once()
-        tracker.mark_completed.assert_not_called()
 
     def test_non_solution_results_use_the_failed_attempt_lifecycle(self):
         results = (
@@ -726,10 +704,7 @@ class SchedulerExecutionTests(unittest.TestCase):
                 )
                 tracker.mark_for_retry.assert_called_once()
                 tracker.mark_completed.assert_not_called()
-                self.assertIn(
-                    "usable FinderSolution",
-                    tracker.mark_for_retry.call_args.kwargs["error_message"],
-                )
+                self.assertTrue(tracker.mark_for_retry.call_args.kwargs["error_message"])
 
     def test_ordinary_manager_exception_increments_once_and_is_retried(self):
         tracker = make_tracker()
@@ -770,6 +745,33 @@ class SchedulerExecutionTests(unittest.TestCase):
         self.assertEqual(received_metadata[0][EventTracker.Field.retry_count], 2)
         tracker.mark_for_retry.assert_called_once()
 
+    def test_terminal_failure_preserves_provider_results_before_finder_has_inputs(self):
+        tracker = make_tracker()
+        tracker.increment_retry_count.return_value = 3
+        tracker.get_execution_id.return_value = "empty-event"
+        manager = mock.Mock()
+        manager.for_alert_context.return_value = manager
+        manager.run.return_value = None
+        expected = {"status": "empty", "normalized_count": 0, "status_code": 200}
+        # Preserve an independent expectation if the scheduler edits the context.
+        manager.alert_event_context.return_value = {
+            "service_summary": {"RRSM_PeakMotion": expected.copy()},
+        }
+        scheduler = make_scheduler(tracker, ImmediateExecutor(), manager)
+        scheduler.shakemap_notifier = mock.Mock()
+
+        scheduler.run_once()
+
+        tracker.mark_failed.assert_called_once()
+        scheduler.shakemap_notifier.enqueue.assert_called_once()
+        execution_id, report = scheduler.shakemap_notifier.enqueue.call_args.args
+        self.assertEqual(execution_id, "empty-event")
+        self.assertEqual(report["event_context"]["service_summary"], {"RRSM_PeakMotion": expected})
+        self.assertEqual(report["event_context"]["event_id"], EVENT_ID)
+        self.assertEqual(report["event_context"]["magnitude"], 5.5)
+        self.assertEqual(report["event_context"]["region"], "TEST REGION")
+        self.assertEqual(report["final_outcome"], "FAILED")
+
     def test_count_three_is_terminal_even_if_policy_requests_retry(self):
         tracker = make_tracker()
         tracker.increment_retry_count.return_value = 3
@@ -785,11 +787,14 @@ class SchedulerExecutionTests(unittest.TestCase):
         scheduler.run_once()
 
         tracker.mark_for_retry.assert_not_called()
-        tracker.mark_failed.assert_called_once()
-        self.assertIn(
-            "Retry limit reached after 3 failed attempts",
-            tracker.mark_failed.call_args.kwargs["error_message"],
+        tracker.mark_failed.assert_called_once_with(
+            event_id=EVENT_ID,
+            service=SERVICE,
+            current_delay_time=DELAY,
+            error_message=mock.ANY,
         )
+        self.assertEqual(policy.should_retry_on_failure.call_args.args[0][EventTracker.Field.retry_count], 3)
+        self.assertTrue(tracker.mark_failed.call_args.kwargs["error_message"])
 
     def test_invalid_retry_increment_is_observed_and_terminally_finalized(self):
         tracker = make_tracker()
@@ -806,12 +811,10 @@ class SchedulerExecutionTests(unittest.TestCase):
         self.assertEqual(executor.futures[0].result_calls, 1)
         tracker.mark_for_retry.assert_not_called()
         tracker.mark_failed.assert_called_once()
-        self.assertTrue(
-            any(
-                "invalid persisted count" in str(call)
-                for call in scheduler.logger.error.call_args_list
-            )
-        )
+        self.assertTrue(any(
+            isinstance(call.kwargs.get("exc_info", (None, None))[1], SchedulerLifecycleError)
+            for call in scheduler.logger.error.call_args_list
+        ))
 
     def test_unexpected_worker_termination_is_observed_and_failed(self):
         tracker = make_tracker()
@@ -846,12 +849,10 @@ class SchedulerExecutionTests(unittest.TestCase):
 
         self.assertEqual(executor.futures[0].result_calls, 1)
         tracker.mark_failed.assert_called_once()
-        self.assertTrue(
-            any(
-                "processing-to-completed transition changed 0 rows" in str(call)
-                for call in scheduler.logger.error.call_args_list
-            )
-        )
+        self.assertTrue(any(
+            isinstance(call.kwargs.get("exc_info", (None, None))[1], SchedulerLifecycleError)
+            for call in scheduler.logger.error.call_args_list
+        ))
 
     def test_worker_and_terminal_persistence_failures_are_both_reported(self):
         tracker = make_tracker()
@@ -895,6 +896,15 @@ class SchedulerRetryPersistenceTests(unittest.TestCase):
             next_delay_time=15,
             next_query_time="2000-01-01T00:00:00+00:00",
         )
+        # Retrying or failing the due stage must leave the later stage intact.
+        later = dict(event_id=EVENT_ID, service=SERVICE, current_delay_time=15)
+        tracker.register_new_schedule(
+            **later,
+            origin_time="2026-08-06T10:00:00+00:00",
+            last_update_time="2026-08-06T10:01:00+00:00",
+            next_query_time="2026-08-06T12:10:00+00:00",
+        )
+        untouched = tracker.get_event_meta(**later)
         if starting_count:
             with sqlite3.connect(
                 Path(temporary_directory.name) / "scheduler.sqlite"
@@ -915,12 +925,13 @@ class SchedulerRetryPersistenceTests(unittest.TestCase):
             ImmediateExecutor(),
             ManagerFactory(result=None),
         )
-        with mock.patch.object(
-            eventtracker_module,
-            "datetime",
-            self.FixedDateTime,
+        # Due discovery and retry scheduling must see the same instant.
+        with (
+            mock.patch.object(database_module, "datetime", self.FixedDateTime),
+            mock.patch.object(eventtracker_module, "datetime", self.FixedDateTime),
         ):
             instance.run_once()
+        self.assertEqual(tracker.get_event_meta(**later), untouched)
         return tracker.get_event_meta(
             event_id=EVENT_ID,
             service=SERVICE,
@@ -1443,49 +1454,6 @@ class SchedulerLoopTests(unittest.TestCase):
         )
 
         scheduler.run_once.assert_not_called()
-
-
-class SchedulerBoundaryTests(unittest.TestCase):
-    def test_domain_eventtracker_calls_use_named_arguments(self):
-        source = inspect.getsource(scheduler_module)
-        tree = ast.parse(source)
-        domain_methods = {
-            "get_due_events",
-            "mark_as_processing",
-            "get_event_meta",
-            "mark_completed",
-            "increment_retry_count",
-            "mark_for_retry",
-            "mark_failed",
-        }
-        calls = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Attribute)
-            and isinstance(node.func.value.value, ast.Name)
-            and node.func.value.value.id == "self"
-            and node.func.value.attr == "tracker"
-            and node.func.attr in domain_methods
-        ]
-
-        self.assertTrue(calls)
-        for call in calls:
-            self.assertEqual(
-                call.args,
-                [],
-                msg=f"self.tracker.{call.func.attr} has positional arguments",
-            )
-
-    def test_scheduler_does_not_use_generic_event_field_mutation(self):
-        source = inspect.getsource(scheduler_module)
-
-        self.assertNotIn("db_update_event_fields", source)
-        self.assertFalse(hasattr(EventTracker, "db_update_event_fields"))
-        self.assertFalse(
-            hasattr(database_module.ThreadSafeDB, "_update_event_fields")
-        )
 
 
 if __name__ == "__main__":

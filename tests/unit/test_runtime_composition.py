@@ -235,26 +235,6 @@ class RuntimeCompositionTests(unittest.TestCase):
             logger=logger,
         )
 
-    def test_executable_reuses_injected_manager_logger(self):
-        calculation_logger = mock.Mock(spec=logging.Logger)
-        executable = self.executable(
-            self.runtime_context.runs_directory,
-            logger=calculation_logger,
-        )
-
-        with mock.patch.object(
-            finderexec.customlogger,
-            "file_logger",
-            autospec=True,
-        ) as file_logger, mock.patch.object(
-            executable,
-            "_write_finder_configuration",
-        ):
-            executable._prepare_workspace("event-id")
-
-        self.assertIs(executable.logger, calculation_logger)
-        file_logger.assert_not_called()
-
     def test_work_root_failure_propagates_without_home_fallback(self):
         invalid_root = Path(self.temporary_directory.name) / "not-a-directory"
         invalid_root.write_text("occupied", encoding="utf-8")

@@ -305,6 +305,8 @@ class RegionalRecoveryTests(unittest.TestCase):
         text = error_diagnostic(error, operation="submission")
         self.assertIn("HTTP 503", text)
         self.assertIn("Selected data unavailable", text)
-        self.assertIn("readiness", text)
+        # A temporary outage warrants different operator guidance than a generic failure.
+        generic = error_diagnostic(ShakeMapHTTPError(500, error.body), operation="submission")
+        self.assertNotEqual(text.replace("503", "500"), generic)
         self.assertNotIn("hidden", text)
         self.assertNotIn("arbitrary", text)

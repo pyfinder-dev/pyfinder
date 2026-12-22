@@ -63,7 +63,8 @@ def assert_cli_help(pyfinder_command):
             check=False,
         )
         require(completed.returncode == 0, completed.stderr)
-        require("usage:" in completed.stdout.lower(), "CLI help was not rendered")
+        for workflow in command or ("continuous", "playback"):
+            require(workflow in completed.stdout, "CLI help omitted " + workflow)
 
         if command == ("playback",):
             for option in ("--event-ids", "--full-schedule", "--fast", "--verbosity"):

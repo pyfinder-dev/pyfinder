@@ -15,7 +15,8 @@ import unittest
 from unittest import mock
 import zipfile
 
-from pyfinder import __version__, cli
+import pyfinder
+from pyfinder import cli
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -201,7 +202,8 @@ threading.Thread.start = reject_operation
 
     def test_distribution_metadata_and_console_entry_point(self):
         self.assertEqual(self.metadata["Name"], "pyfinder")
-        self.assertEqual(self.metadata["Version"], __version__)
+        self.assertTrue(pyfinder.__version__)
+        self.assertEqual(self.metadata["Version"], pyfinder.__version__)
         self.assertEqual(self.metadata["Requires-Python"], ">=3.12")
         self.assertEqual(
             set(self.metadata.get_all("Requires-Dist", [])),
@@ -268,10 +270,10 @@ threading.Thread.start = reject_operation
         self.assertTrue(script_path.is_file())
         environment = self.installed_environment()
 
-        for arguments in (
-            ("--help",),
-            ("continuous", "--help"),
-            ("playback", "--help"),
+        for arguments, expected in (
+            (("--help",), ("continuous", "playback")),
+            (("continuous", "--help"), ("continuous", "PYFINDER_SHAKEMAP_ENABLED")),
+            (("playback", "--help"), ("playback", "--event-ids", "--full-schedule", "--fast")),
         ):
             with self.subTest(arguments=arguments):
                 result = subprocess.run(
@@ -283,7 +285,8 @@ threading.Thread.start = reject_operation
                     check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("usage: pyfinder", result.stdout)
+                for token in expected:
+                    self.assertIn(token, result.stdout)
 
         self.assertEqual(tuple(self.outside_directory.iterdir()), ())
 
@@ -291,16 +294,12 @@ threading.Thread.start = reject_operation
         script_path = self.installed_target / "bin" / "pyfinder"
         environment = self.installed_environment()
         cases = (
-            (
-                ("continuous",),
-                "required runtime directory does not exist: "
-                "/home/sysop/runtime/pyfinder",
-            ),
-            (("on-demand",), "invalid choice"),
-            (("playback", "--test"), "unrecognized arguments: --test"),
-            (("playback", "--event-id", "EVENT"), "unrecognized arguments"),
-            (("playback", "--event-ids"), "expected at least one argument"),
-            (("playback", "--log-file", "anything"), "unrecognized arguments"),
+            (("continuous",), "/home/sysop/runtime/pyfinder"),
+            (("on-demand",), "on-demand"),
+            (("playback", "--test"), "--test"),
+            (("playback", "--event-id", "EVENT"), "--event-id"),
+            (("playback", "--event-ids"), "--event-ids"),
+            (("playback", "--log-file", "anything"), "--log-file"),
         )
 
         for arguments, diagnostic in cases:
@@ -314,7 +313,12 @@ threading.Thread.start = reject_operation
                     check=False,
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn(diagnostic, result.stderr)
+                # Match the rejected option itself, not a prefix of --event-ids
+                # in the usage text printed alongside every parser error.
+                if diagnostic.startswith("--"):
+                    self.assertRegex(result.stderr, rf"{diagnostic}\b")
+                else:
+                    self.assertIn(diagnostic, result.stderr)
                 self.assertNotIn("forbidden operational", result.stderr)
 
         help_result = subprocess.run(
@@ -561,7 +565,6 @@ class RetiredStartupScriptTests(unittest.TestCase):
         script_path = PROJECT_ROOT / "pyfinder" / "startMonitoring.sh"
         source = script_path.read_text(encoding="utf-8")
 
-        self.assertIn("pyfinder continuous", source)
         self.assertNotIn("nohup", source)
         self.assertNotIn("python3.9", source)
         self.assertNotIn("start_monitoring.py", source)

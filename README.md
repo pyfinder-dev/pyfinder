@@ -344,41 +344,69 @@ no delivery. The launcher forwards this variable by name and refuses an explicit
 mismatch with an existing container; it does not recreate containers or copy
 credentials. Keep the file readable only by the intended runtime account.
 
-The configuration uses `smtp_server`, `smtp_port`, `from`, `to`, `password` and
-`subject`. SMTP authentication uses `from`; the historical `address` field is
-accepted but unused. Delivery connects to `smtp_server`.
+The configuration uses `smtp_server`, `smtp_port`, `from`, `to` and `password`.
+SMTP authentication uses `from`. Older files may still include `address` and
+`subject`. PyFinder ignores both settings.
 `security` defaults to `starttls` (or explicitly `tls`); `timeout` defaults to 30
 seconds and must be positive and at most 300. Recipients remain hidden from each
 other in message headers. Settings are kept outside scientific configuration
 and never included in diagnostic logs.
 
-Without `alert_lists`, the existing `to` recipients form one `default` audience
-for SUCCESS and FAILED outcomes. To choose separate audiences, add `alert_lists`
-to that same private file. Each entry has `name`, `recipients`, `outcomes` and
-`required_attachments`; outcomes can include SUCCESS, FAILED, INTERRUPTED and
-UNKNOWN. No recipients are provided automatically. An empty required list means
-all retained attachments are optional; absent native artifacts are identified in
-the report. Require specific filenames such as `data_0`, `service.log`,
-`provenance.json`, `product-manifest.json` or `intensity.jpg` when appropriate.
-Missing required evidence holds delivery as BLOCKED. Native requirements apply
-to the final attempt, not an earlier failed regional run.
+The subject follows `pyFinder <event_id> M<magnitude> <region>`. For example,
+`pyFinder 20260816_0000360 M5.5 FLORES REGION, INDONESIA`. Live alerts use
+the EMSC event ID, magnitude and region saved for that scheduled update.
+The message opens with the current and next scheduled delays. Both are
+measured from the start of the schedule. For example, a 5-minute update
+followed by a 15-minute update has a 10-minute gap on the normal schedule.
+The final update shows **Next delay: None scheduled**.
+Playback uses the available reference event and marks missing fields unavailable.
 
-Messages identify the public calculation, private attempt, native sequence and
-selected configuration. Service selection and materialization are reported
-separately from evidence that native execution occurred. When PyFinder requests
-global after a confirmed regional configuration failure, the report retains
-both attempts, the fallback reason and the final outcome.
-Where FinDer input was prepared, the manager also retains its authoritative
-earthquake and provider display metadata for the readable email summary.
-Observation time is labelled separately from earthquake origin. The selected
-FinDer solution summary is separately retained at manager return,
-with depth in km and magnitude unchanged. Physical origin comes from authoritative
-earthquake metadata, never FinDer's internal timestamp. Missing values remain
-explicitly unavailable; no catalogue magnitude type is assigned to FinDer.
-FinDer input bytes and available native request/log/provenance/manifest/image
-artifacts are captured in caller-owned `state/alert-evidence` before mutable
-same-ID paths are reused. This is an email evidence snapshot, not a complete
-scientific product archive. No scientific retry is caused by email delivery.
+The email has three sections in both HTML and plain text.
+
+1. **FinDer solution** shows the UTC origin time assigned by FinDer, followed
+   by the selected magnitude, coordinates and depth. During playback, FinDer
+   assigns this time when it processes the historical event.
+2. **Authoritative earthquake parameters** shows the reference event, including
+   its UTC origin time. FinDer's internal timestamp never supplies that time.
+3. **Service summary** gives each provider one row, followed by the local
+   ShakeMap calculation. USGS ShakeMap stations and the local calculation
+   are separate. Counts show usable observations before merging across sources.
+
+Success means a successful request yielded usable observations. Partial success
+means data survived an incomplete request. An HTTP 200 response with no usable
+observations is shown as **No usable data**. **Not contacted** means the
+update stopped before requests began. **Disabled in settings** means PyFinder
+was configured to skip that provider. **N/A** means PyFinder lacks
+enough information to confirm the result for this update. This can happen
+during live processing as well as in older reports.
+
+The **Note** section shows free space on the host volume that holds PyFinder
+runtime data. PyFinder checks it when preparing each email for delivery.
+If the check fails, the email still goes out with **N/A** for disk space.
+
+The attached `calculation-report.json` includes the workflow outcome, individual
+ShakeMap attempts, configuration, fallback reason when applicable, and execution
+details. Available attachments also include the following files.
+
+- FinDer inputs, earthquake context and the selected solution summary
+- Original FinDer event file `core_info_0`, rupture file `finder_rupture_list_0`
+  and processed channels `finder-data_0` (the input remains `data_0`)
+- The ShakeMap intensity map
+
+The `attempt-N-` prefix numbers groups of files. See the calculation report for
+the actual number of ShakeMap attempts. PyFinder keeps ShakeMap request files,
+the product manifest, logs, provenance and the service observation in `state/alert-evidence`.
+These files stay on the host. Email delivery never triggers a scientific retry.
+
+Without `alert_lists`, the `to` recipients form one default audience for SUCCESS
+and FAILED. Each optional list needs `name`, `recipients`, `outcomes` and
+`required_attachments`. Outcomes also support INTERRUPTED and UNKNOWN.
+Use unprefixed names such as `finder_rupture_list_0` or `intensity.jpg`.
+Use an empty list if all files are optional. A missing required file blocks
+delivery. ShakeMap requirements apply to the final attempt. Remove any
+requirement for `event.xml`, `event_dat.xml`, `rupture.json`, `product-manifest.json`,
+`service.log`, `shake.log`, `provenance.json` or `observation.json` before upgrading,
+or delivery to that audience will be blocked.
 
 Delivery records live alongside workflow state in the existing SQLite database.
 PENDING survives restart; SENT is not replayed. Explicit rejection is FAILED,

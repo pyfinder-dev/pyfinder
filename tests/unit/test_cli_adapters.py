@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from pyfinder import playback, runtime
+from pyfinder import cli, playback, runtime
 
 
 class PlaybackAdapterTests(unittest.TestCase):
@@ -47,15 +47,21 @@ class PlaybackAdapterTests(unittest.TestCase):
         return doubles
 
     def test_list_never_constructs_scheduler_or_remote_services(self):
-        self.arguments.list_events = True
-        with ExitStack() as stack:
-            doubles = self.patches(stack)
-            self.assertEqual(playback.run_cli(self.arguments, runtime_context=self.context), 0)
-        for name in (
-            "FollowUpScheduler", "build_shakemap_boundary",
-            "configured_alert_settings", "EventTracker",
+        # Listing the bundled events must work even before ShakeMap is configured.
+        arguments = cli.build_parser().parse_args(["playback", "--list"])
+        with (
+            mock.patch.dict("os.environ", {"PYFINDER_SHAKEMAP_ENABLED": "invalid"}),
+            mock.patch.object(playback, "FollowUpScheduler") as scheduler,
+            mock.patch.object(playback, "build_shakemap_boundary") as boundary,
+            mock.patch.object(playback, "configured_alert_settings") as alerts,
+            mock.patch.object(playback, "EventTracker") as tracker,
+            redirect_stdout(io.StringIO()) as output,
         ):
-            doubles[name].assert_not_called()
+            self.assertEqual(cli.dispatch(arguments, bootstrap=lambda workflow: self.context), 0)
+        for event_id in playback.DEFAULT_EVENT_IDS:
+            self.assertIn(event_id, output.getvalue())
+        for resource in (scheduler, boundary, alerts, tracker):
+            resource.assert_not_called()
 
     def test_provider_entry_gets_full_workflow_and_persistent_private_database(self):
         with ExitStack() as stack:
@@ -82,16 +88,18 @@ class PlaybackAdapterTests(unittest.TestCase):
         with ExitStack() as stack:
             doubles = self.patches(stack)
             stack.enter_context(mock.patch.object(playback, "continuous_shakemap_configuration", return_value={}))
-            with self.assertRaisesRegex(runtime.RuntimeBootstrapError, "requires the full chain"):
+            with self.assertRaisesRegex(runtime.RuntimeBootstrapError, "PYFINDER_SHAKEMAP_ENABLED"):
                 playback.run_cli(self.arguments, runtime_context=self.context)
         doubles["EventTracker"].assert_not_called()
 
     def test_scheduler_construction_failure_closes_all_untransferred_resources(self):
         with ExitStack() as stack:
             doubles = self.patches(stack)
-            doubles["FollowUpScheduler"].side_effect = RuntimeError("construction failed")
-            with self.assertRaisesRegex(RuntimeError, "construction failed"):
+            failure = RuntimeError("construction failed")
+            doubles["FollowUpScheduler"].side_effect = failure
+            with self.assertRaises(RuntimeError) as raised:
                 playback.run_cli(self.arguments, runtime_context=self.context)
+        self.assertIs(raised.exception, failure)
         workflow, _inputs = doubles["build_shakemap_boundary"].return_value
         workflow.close.assert_called_once()
         doubles["build_notifier"].return_value.close.assert_called_once()

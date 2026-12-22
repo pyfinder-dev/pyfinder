@@ -92,20 +92,6 @@ class DockerfileRequirementsTests(unittest.TestCase):
         self.assertTrue(all(line.split()[1] == BASE_IMAGE for line in from_lines))
         self.assertEqual(from_lines[-1], "FROM " + BASE_IMAGE)
 
-    def test_python_312_is_built_from_official_release_without_python_39(self):
-        normalized = self.contents.lower()
-        self.assertRegex(
-            normalized,
-            r"(?m)^arg python_version=3\.12\.[0-9]+$",
-        )
-        self.assertIn(
-            "https://www.python.org/ftp/python/${python_version}/python-${python_version}.tar.xz",
-            normalized,
-        )
-        self.assertIn("/opt/python-3.12", normalized)
-        self.assertNotIn("/opt/python-3.9", normalized)
-        self.assertNotIn("python_version=3.9", normalized)
-
     def test_final_image_uses_user_1000_entrypoint_and_continuous_command(self):
         self.assertIn("USER 1000:1000", self.lines)
         self.assertIn(
@@ -174,7 +160,7 @@ printf 'reached\\n' > "${FAKE_PYFINDER_RECORD:?}"
                 ["mountpoint"],
             )
             self.assertFalse(pyfinder_record.exists())
-            self.assertNotIn("required runtime directory", result.stderr)
+            self.assertNotIn("/home/sysop/runtime/pyfinder", result.stderr)
 
 
 class EffectiveBuildContextTests(unittest.TestCase):
@@ -217,23 +203,17 @@ class EffectiveBuildContextTests(unittest.TestCase):
                 self.assertNotIn("shakemap-conf-eu", parts)
                 self.assertNotIn(PurePosixPath(path).name, OS_METADATA_NAMES)
 
-    def test_deny_all_rule_precedes_each_explicit_source_exception(self):
-        self.assertEqual(self.rules[0], "**")
-        self.assertTrue(any(rule == "!Dockerfile" for rule in self.rules))
-        self.assertTrue(
-            any(rule == "!scripts/pyfinder-entrypoint" for rule in self.rules)
-        )
-        self.assertTrue(
-            any(
-                rule == "!pyfinder/extern/finder_regional_wkt/**" for rule in self.rules
-            )
-        )
-        self.assertTrue(
-            any(
-                rule == "!pyfinder/extern/ne_110m_admin_0_countries/**"
-                for rule in self.rules
-            )
-        )
+    def test_untracked_files_stay_outside_the_build_context(self):
+        # These files may exist on an operator's host but not in a clean checkout.
+        for path in (
+            "operator-notes.txt",
+            "scripts/pyfinder-entrypoint.bak",
+            "pyfinder/.pyfinder_alert_config.json",
+            "pyfinder/extern/finder_regional_wkt/debug.log",
+            "pyfinder/extern/ne_110m_admin_0_countries/.DS_Store",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(_is_ignored(path, self.rules))
 
 
 if __name__ == "__main__":

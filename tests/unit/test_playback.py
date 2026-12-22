@@ -49,7 +49,10 @@ class PlaybackScheduleTests(unittest.TestCase):
                 playback.run_cli(arguments, runtime_context=context)
 
         text = context.process_log_path.read_text()
-        self.assertIn("PYFINDER_SHAKEMAP_CONFIGURATION is obsolete and ignored", text)
+        self.assertTrue(any(
+            "WARNING" in line and "PYFINDER_SHAKEMAP_CONFIGURATION" in line
+            for line in text.splitlines()
+        ))
         self.assertNotIn("private-obsolete-value", text)
 
     def rows(self):

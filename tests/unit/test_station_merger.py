@@ -10,6 +10,7 @@ from pyfinder.pyfinderconfig import (
     USGS_DYFI_SERVICE,
 )
 from pyfinder.utils.station_merger import StationMerger
+from tests.unit.diagnostics import assert_logged, messages
 
 
 def measurement(
@@ -96,6 +97,7 @@ class StationMergerTests(unittest.TestCase):
         merged, _logger = self.merge(available_results)
 
         self.assertEqual(merged, [esm, rrsm])
+        self.assertIs(merged[1], rrsm)
         self.assertNotIn(EMSC_FELT_REPORT_SERVICE, available_results)
 
         merged, _logger = self.merge({
@@ -159,29 +161,14 @@ class StationMergerTests(unittest.TestCase):
         self.assertEqual(merged, [esm])
         self.assertIs(merged[0], esm)
         self.assertEqual(esm, esm_before)
-        self.assertTrue(any(
-            "lower-priority instrumental observation" in call.args[0]
-            and RRSM_PEAK_MOTION_SERVICE in call.args[1:]
-            and ESM_SHAKEMAP_SERVICE in call.args[1:]
-            for call in logger.warning.call_args_list
-        ))
-
-    def test_lower_priority_identity_survives_when_higher_source_lacks_it(self):
-        higher_other = measurement(station="OTHER")
-        lower = measurement(source="RRSM", station="TARGET")
-
-        merged, _logger = self.merge({
-            ESM_SHAKEMAP_SERVICE: [higher_other],
-            RRSM_PEAK_MOTION_SERVICE: [lower],
-        })
-
-        self.assertEqual(merged, [higher_other, lower])
-        self.assertIs(merged[1], lower)
+        assert_logged(
+            logger.warning, RRSM_PEAK_MOTION_SERVICE, ESM_SHAKEMAP_SERVICE,
+            "NW", "STA", "HHE",
+        )
 
     def test_same_service_duplicate_warns_and_keeps_first_record(self):
-        first = measurement(source="RRSM", pga=1.0)
-        second = measurement(source="RRSM", pga=100.0)
-        identity = ("NW", "STA", "", "HHE")
+        first = measurement(source="RRSM", location="01", pga=1.0)
+        second = measurement(source="RRSM", location="01", pga=100.0)
 
         merged, logger = self.merge({
             RRSM_PEAK_MOTION_SERVICE: [first, second],
@@ -190,21 +177,12 @@ class StationMergerTests(unittest.TestCase):
         self.assertEqual(merged, [first])
         self.assertIs(merged[0], first)
         logger.warning.assert_called_once()
-        warning = logger.warning.call_args
-        self.assertIn("duplicate instrumental observation", warning.args[0])
-        self.assertIn("used as its representative", warning.args[0])
-        self.assertNotIn("retained", warning.args[0].lower())
-        self.assertNotIn("surviv", warning.args[0].lower())
-        self.assertEqual(warning.args[1:], (
-            RRSM_PEAK_MOTION_SERVICE,
-            identity,
-        ))
+        assert_logged(logger.warning, RRSM_PEAK_MOTION_SERVICE, "NW", "STA", "01", "HHE")
 
     def test_same_service_duplicate_is_warned_after_global_loss(self):
         higher = measurement(source="ESM", pga=1.0)
         lower_first = measurement(source="RRSM", pga=50.0)
         lower_second = measurement(source="RRSM", pga=100.0)
-        identity = ("NW", "STA", "", "HHE")
 
         merged, logger = self.merge({
             ESM_SHAKEMAP_SERVICE: [higher],
@@ -215,28 +193,13 @@ class StationMergerTests(unittest.TestCase):
         self.assertIs(merged[0], higher)
         self.assertNotIn(lower_first, merged)
         self.assertNotIn(lower_second, merged)
-        self.assertEqual(logger.warning.call_count, 2)
-
-        cross_service = logger.warning.call_args_list[0]
-        self.assertIn(
-            "lower-priority instrumental observation",
-            cross_service.args[0],
-        )
-        self.assertEqual(cross_service.args[1:], (
-            RRSM_PEAK_MOTION_SERVICE,
-            identity,
-            ESM_SHAKEMAP_SERVICE,
-        ))
-
-        same_service = logger.warning.call_args_list[1]
-        self.assertIn("duplicate instrumental observation", same_service.args[0])
-        self.assertIn("used as its representative", same_service.args[0])
-        self.assertNotIn("retained", same_service.args[0].lower())
-        self.assertNotIn("surviv", same_service.args[0].lower())
-        self.assertEqual(same_service.args[1:], (
-            RRSM_PEAK_MOTION_SERVICE,
-            identity,
-        ))
+        warnings = messages(logger.warning)
+        self.assertEqual(len(warnings), 2)
+        # Both collisions involve RRSM, only the cross-source one involves ESM.
+        self.assertEqual(sum(ESM_SHAKEMAP_SERVICE in text for text in warnings), 1)
+        for text in warnings:
+            for identifier in (RRSM_PEAK_MOTION_SERVICE, "NW", "STA", "HHE"):
+                self.assertIn(identifier, text)
 
     def test_output_is_not_selected_or_sorted_by_pga(self):
         esm_first = measurement(station="FIRST", pga=1.0)

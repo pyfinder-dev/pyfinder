@@ -13,6 +13,7 @@ from pyfinder.services.database import ThreadSafeDB
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 
 
 class ScheduleRegistrationError(RuntimeError):
@@ -56,6 +57,7 @@ class EventTracker:
         last_data_hash = "last_data_hash"
         last_data_snapshot = "last_data_snapshot"
         emsc_alert_json = "emsc_alert_json"
+        alert_identity = "alert_identity"
         last_modified = "last_modified"
         region = "region"
         emsc_latitude = "emsc_latitude"
@@ -150,6 +152,16 @@ class EventTracker:
                     region = parsed.get("flynn_region")
                     if region is not None:
                         meta[self.Field.region] = str(region)
+                    # The listener accepts alerts without depth or coordinates.
+                    # A failure email can still identify the announcement, but
+                    # these three fields alone cannot authorize a calculation.
+                    magnitude = parsed.get("mag")
+                    if (parsed.get("unid") == event_id and isinstance(region, str)
+                            and (type(magnitude) is int or
+                                 isinstance(magnitude, float) and math.isfinite(magnitude))):
+                        meta[self.Field.alert_identity] = {
+                            "event_id": event_id, "magnitude": magnitude, "region": region,
+                        }
                     # Keep the legacy raw coordinate fields for current callers.
                     # EventContext separately validates and copies the complete
                     # authoritative alert before scheduler execution.

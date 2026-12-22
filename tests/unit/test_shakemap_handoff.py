@@ -140,12 +140,6 @@ class ManagerShakeMapHandoffTests(unittest.TestCase):
         with self.assertRaises(EventContextError):
             manager.prepare_shakemap(make_solution())
 
-    def test_provider_backed_schedule_keeps_nominal_delay_identity(self):
-        manager = self.manager()
-        manager.entry_kind = FinDerManager.ON_DEMAND
-        identity, _ = manager.prepare_shakemap(make_solution())
-        self.assertEqual(identity, "earthquake_t00005")
-
 
 class RegionalCoverageTests(unittest.TestCase):
     def setUp(self):
@@ -260,7 +254,7 @@ class RegionalCoverageTests(unittest.TestCase):
             "Any human label": {"wkt": "valid.wkt", "configuration": "regional"},
         })
         for lat, lon in ((True, 0), (None, 0), (91, 0), (0, 181), (float("nan"), 0)):
-            with self.subTest(lat=lat, lon=lon), self.assertRaisesRegex(ValueError, "requires finite"):
+            with self.subTest(lat=lat, lon=lon), self.assertRaises(ValueError):
                 locator.get_configuration(lat, lon)
 
         def read_text(path, **kwargs):

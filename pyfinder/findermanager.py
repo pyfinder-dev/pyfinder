@@ -30,11 +30,13 @@ from pyfinder.pyfinderconfig import (
     EMSC_FELT_REPORT_SERVICE,
     ESM_SHAKEMAP_SERVICE,
     RRSM_PEAK_MOTION_SERVICE,
+    SHIPPED_SERVICE_PRIORITY,
     USGS_SHAKEMAP_SERVICE,
     USGS_DYFI_SERVICE,
     pyfinderconfig,
 )
 from pyfinder.service_priority import resolve_service_priority
+from pyfinder.services.alert_evidence import before_collection, provider_summary
 from pyfinder.services.eventid_mapping import EventIDMapper, EventIDMappingError
 from pyfinder.utils import customlogger
 from paramws.clients import (
@@ -133,6 +135,9 @@ class FinDerManager:
 
         # Solution metadata mainly for information purposes
         self.metadata = metadata or {}
+        self._has_alert_parameters = False
+        self._collection_started = False
+        self._normalized_services = set()
 
         # FinDer data directories
         self.finder_temp_data_dir = self.configuration["finder-executable"]["finder-temp-data-dir"]
@@ -767,6 +772,7 @@ class FinDerManager:
     def _normalize_acquired_providers(self, acquired, event_context, event_id):
         """Build normalized available results and complete provider outcomes."""
         available_results = {}
+        self._normalized_services = set()
         for service_name, provider_result in acquired.items():
             outcome = provider_result["outcome"]
             normalized = []
@@ -802,6 +808,7 @@ class FinDerManager:
                 self.logger.error(diagnostic)
 
             outcome["normalized_count"] = len(normalized)
+            self._normalized_services.add(service_name)
             available_results[service_name] = normalized
         return available_results
 
@@ -834,6 +841,40 @@ class FinDerManager:
         )
         return merger.merge(available_results)
 
+    def alert_event_context(self):
+        """Describe this attempt, including failures before FinDer input capture.
+
+        Provider counts describe usable observations before cross-source merging.
+        A provider can supply observations after a partial request, or return HTTP
+        200 without any usable data. Never expose provider error text here.
+        """
+        fields = (
+            "current_delay", "minutes_until_next_update", "nominal_next_delay",
+            "scheduled_for_utc", "execution_started_at_utc",
+        )
+        if self._has_alert_parameters:
+            fields += (
+                "origin_time", "latitude", "longitude", "depth",
+                "magnitude", "magnitude_type", "region",
+            )
+        context = {key: self.metadata[key] for key in fields if key in self.metadata}
+        if self._has_alert_parameters:
+            context["event_id"] = self.event_context.get_event_id()
+        if not self._collection_started:
+            context.update(before_collection(self.configuration))
+            return context
+        enabled = self.configuration.get("general", {}).get("services-enabled", [])
+        outcomes = self.metadata.get("provider_outcomes", {})
+        context["service_summary"] = {
+            service: provider_summary(
+                outcomes.get(service, {}),
+                enabled=not isinstance(enabled, list) or service in enabled,
+                normalized=service in self._normalized_services,
+            )
+            for service in SHIPPED_SERVICE_PRIORITY
+        }
+        return context
+
     def _capture_selected_solution_summary(self, solution):
         """Retain display values from the selected solution without changing it.
 
@@ -851,6 +892,12 @@ class FinDerManager:
                 "source": "selected FinDer solution",
                 "physical_origin_time": self.metadata.get("origin_time"),
             }
+            # Line one of core_info_0 is FinDer's own assigned time. An
+            # incomplete timestamp must not discard the rest of the solution.
+            try:
+                summary["finder_origin_time_epoch"] = event.get_origin_time_epoch()
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                summary["finder_origin_time_epoch"] = None
             for field in ("latitude", "longitude", "depth", "magnitude"):
                 value = getattr(event, "get_" + field)() if event is not None else None
                 available = (
@@ -871,6 +918,13 @@ class FinDerManager:
         # Check if the event_id is not None
         if not event_id:
             raise ValueError("An event_id must be provided intead of None")
+
+        # A manager reused after an earlier attempt must never report its
+        # observations or another event's parameters on an early failure.
+        self._has_alert_parameters = False
+        self._collection_started = False
+        self._normalized_services = set()
+        self.metadata.pop("provider_outcomes", None)
 
         if self.entry_kind == self.ALERT_BACKED:
             if not isinstance(self.event_context, EventContext):
@@ -895,6 +949,7 @@ class FinDerManager:
                 )
                 return None
             authoritative_event = self.event_context
+            self._has_alert_parameters = True
         else:
             authoritative_event = None
 
@@ -910,6 +965,7 @@ class FinDerManager:
             "Querying configured observation services for event %s",
             event_id,
         )
+        self._collection_started = True
         acquired = self._acquire_enabled_providers(event_id)
         self._store_provider_outcomes(acquired)
         self.available_results = {
@@ -940,6 +996,7 @@ class FinDerManager:
 
             self.event_context = authoritative_event
             self._populate_metadata_from_event_context(authoritative_event)
+            self._has_alert_parameters = True
             if (
                 self.finder_configuration_name is None
                 or self.finder_configuration is None
@@ -1042,12 +1099,7 @@ class FinDerManager:
                     # Retain earthquake display metadata and, when requested,
                     # the normalized USGS evidence already owned by this run.
                     # Credentials and unrelated provider payloads are excluded.
-                    names = ("origin_time", "latitude", "longitude", "depth",
-                             "magnitude", "magnitude_type", "region", "current_delay",
-                             "minutes_until_next_update", "nominal_next_delay",
-                             "scheduled_for_utc", "execution_started_at_utc",
-                             "ESM_status", "RRSM_status")
-                    context = {name: self.metadata[name] for name in names if name in self.metadata}
+                    context = self.alert_event_context()
                     usgs_outcomes = {
                         service: outcome
                         for service, outcome in self.metadata.get("provider_outcomes", {}).items()
@@ -1068,6 +1120,7 @@ class FinDerManager:
                     callback({**files, "event-context.json": json.dumps(context).encode()})
 
                 finder_executable.evidence_callback = capture_inputs
+                finder_executable.output_evidence_callback = callback
             executable = finder_executable.execute(
                 event_data=_event_data,
                 amplitudes=_amplitude_data,

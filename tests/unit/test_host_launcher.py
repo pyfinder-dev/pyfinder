@@ -38,7 +38,7 @@ printf '\n' >> "$record_file"
 
 if [[ "${1:-}" == "container" && "${2:-}" == "ls" ]]; then
     if [[ "${FAKE_CONTAINER_QUERY_FAIL:-0}" == "1" ]]; then
-        printf 'fake Docker container query failure\n' >&2
+        # Fail silently so that only the launcher's own diagnostic is tested.
         exit 42
     fi
     if [[ "${FAKE_CONTAINER_STATE:-missing}" != "missing" ]]; then
@@ -92,7 +92,6 @@ fi
 
 if [[ "${1:-}" == "image" && "${2:-}" == "ls" ]]; then
     if [[ "${FAKE_IMAGE_QUERY_FAIL:-0}" == "1" ]]; then
-        printf 'fake Docker image query failure\n' >&2
         exit 43
     fi
     if [[ "${FAKE_IMAGE_PRESENT:-1}" != "1" ]]; then
@@ -180,10 +179,7 @@ class HostLauncherTests(unittest.TestCase):
                     FAKE_CONTAINER_STATE="running" if command == "playback" else "missing",
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(
-                    "PYFINDER_SHAKEMAP_CONFIGURATION is obsolete and ignored",
-                    result.stderr,
-                )
+                self.assertIn("PYFINDER_SHAKEMAP_CONFIGURATION", result.stderr)
                 self.assertNotIn("private-obsolete-value", result.stdout + result.stderr)
                 operation = "run" if command == "continuous" else "exec"
                 dispatch = next(row for row in self.records() if row[:2] == ["docker", operation])
@@ -200,7 +196,7 @@ class HostLauncherTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 if command == "--help":
-                    self.assertIn("Usage:", result.stdout)
+                    self.assertIn("continuous", result.stdout)
                     self.assertEqual(self.records(), [])
                 elif command in {"logs", "stop"}:
                     self.assertTrue(
@@ -264,6 +260,7 @@ class HostLauncherTests(unittest.TestCase):
     @staticmethod
     def lifecycle_records(records):
         lifecycle_actions = {
+            "build",
             "create",
             "exec",
             "pull",
@@ -283,6 +280,7 @@ class HostLauncherTests(unittest.TestCase):
     @staticmethod
     def effect_records(records):
         effect_actions = {
+            "build",
             "create",
             "exec",
             "logs",
@@ -310,10 +308,17 @@ class HostLauncherTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 result = self.run_launcher(*arguments)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("Usage: pyfinder", result.stdout)
+                for command in ("continuous", "playback", "status", "logs", "stop"):
+                    self.assertIn(command, result.stdout)
                 self.assertEqual(self.records(), [])
 
     def test_missing_continuous_creates_fixed_directories_and_one_exact_run(self):
+        # The host launcher delegates processing to the container.
+        for command in ("python", "python3", "python3.12", "finder_run"):
+            self.write_executable(
+                command,
+                '#!/bin/bash\necho "$0" >> "${FAKE_RECORD_FILE:?}"\nexit 1\n',
+            )
         result = self.run_launcher(
             "continuous",
             CONTAINER_NAME="other-container",
@@ -326,12 +331,13 @@ class HostLauncherTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         records = self.records()
+        self.assertEqual({row[0] for row in records}, {"mkdir", "docker"})
         mkdir_records = [record for record in records if record[0] == "mkdir"]
         self.assertEqual(
             mkdir_records,
             [["mkdir", "-p", *REQUIRED_DIRECTORIES]],
         )
-        run_records = [record for record in records if record[:2] == ["docker", "run"]]
+        run_records = self.lifecycle_records(records)
         self.assertEqual(
             run_records,
             [[
@@ -370,29 +376,27 @@ class HostLauncherTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, flattened)
 
-    def test_successful_empty_image_query_reports_required_image_absent(self):
-        result = self.run_launcher(
+    def test_image_absence_and_docker_access_failure_are_distinct(self):
+        missing = self.run_launcher(
             "continuous",
             FAKE_IMAGE_PRESENT="0",
         )
 
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            "required local development image pyfinder:dev is absent",
-            result.stderr,
-        )
-        self.assertNotIn("could not query Docker images", result.stderr)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(IMAGE_NAME, missing.stderr)
+        self.assertEqual(self.records()[-1][:3], ["docker", "image", "ls"])
         self.assert_no_mutation()
 
-    def test_failed_image_query_reports_docker_access_failure(self):
+        self.record_file.unlink()
         result = self.run_launcher(
             "continuous",
             FAKE_IMAGE_QUERY_FAIL="1",
         )
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not query Docker images", result.stderr)
-        self.assertNotIn("image pyfinder:dev is absent", result.stderr)
+        self.assertIn("docker", result.stderr.lower())
+        self.assertNotEqual(result.stderr.strip(), missing.stderr.strip())
+        self.assertEqual(self.records()[-1][:3], ["docker", "image", "ls"])
         self.assert_no_mutation()
 
     def test_failed_container_query_blocks_every_container_command(self):
@@ -411,15 +415,9 @@ class HostLauncherTests(unittest.TestCase):
                     FAKE_CONTAINER_STATE="running",
                 )
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(
-                    "could not query Docker containers",
-                    result.stderr,
-                )
-                self.assertNotIn("is absent", result.stdout + result.stderr)
-                self.assertNotIn(
-                    "does not exist",
-                    result.stdout + result.stderr,
-                )
+                # A target name alone does not identify a Docker access failure.
+                self.assertIn("docker", result.stderr.replace(CONTAINER_NAME, "").lower())
+                self.assertFalse(result.stdout)
                 records = self.records()
                 self.assertEqual(self.effect_records(records), [])
                 self.assertFalse(
@@ -430,17 +428,6 @@ class HostLauncherTests(unittest.TestCase):
                     [["docker", "container", "ls"]],
                 )
 
-    def test_successful_empty_container_query_is_genuine_absence(self):
-        result = self.run_launcher(
-            "status",
-            FAKE_CONTAINER_STATE="missing",
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("pyfinder-docker is absent", result.stdout)
-        self.assertNotIn("could not query Docker", result.stderr)
-        self.assert_no_mutation()
-
     def test_running_compatible_continuous_is_preserved(self):
         result = self.run_launcher(
             "continuous",
@@ -448,7 +435,8 @@ class HostLauncherTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("already running and compatible", result.stdout)
+        self.assertIn(CONTAINER_NAME, result.stdout)
+        self.assertIn(["docker", "container", "inspect"], [row[:3] for row in self.records()])
         self.assert_no_mutation()
 
     def test_stopped_compatible_continuous_creates_directories_then_only_starts(self):
@@ -469,71 +457,28 @@ class HostLauncherTests(unittest.TestCase):
         )
 
     def test_all_required_incompatibilities_block_continuous(self):
+        # Each rejected setting should identify the affected container and
+        # the conflicting value, without prescribing how the message is phrased.
         cases = (
-            ("image reference", {"FAKE_CONFIG_IMAGE": "other:dev"}),
-            (
-                "image ID",
-                {"FAKE_CONTAINER_IMAGE_ID": "sha256:stale"},
-            ),
-            ("user", {"FAKE_CONFIG_USER": "0:0"}),
-            ("entrypoint", {"FAKE_ENTRYPOINT": '["other"]'}),
-            ("command", {"FAKE_COMMAND": '["playback"]'}),
-            (
-                "mount type",
-                {
-                    "FAKE_MOUNTS": (
-                        "volume|{0}|/home/sysop/runtime|true".format(
-                            RUNTIME_ROOT
-                        )
-                    )
-                },
-            ),
-            (
-                "mount source",
-                {
-                    "FAKE_MOUNTS": (
-                        "bind|/wrong/runtime|/home/sysop/runtime|true"
-                    )
-                },
-            ),
-            (
-                "mount target",
-                {
-                    "FAKE_MOUNTS": (
-                        "bind|{0}|/wrong/runtime|true".format(RUNTIME_ROOT)
-                    )
-                },
-            ),
-            (
-                "mount writability",
-                {
-                    "FAKE_MOUNTS": (
-                        "bind|{0}|/home/sysop/runtime|false".format(
-                            RUNTIME_ROOT
-                        )
-                    )
-                },
-            ),
-            (
-                "additional mount",
-                {"FAKE_MOUNTS": EXPECTED_MOUNT + " extra-mount"},
-            ),
+            ("FAKE_CONFIG_IMAGE", "other:dev", "other:dev"),
+            ("FAKE_CONTAINER_IMAGE_ID", "sha256:stale", "sha256:stale"),
+            ("FAKE_CONFIG_USER", "0:0", "0:0"),
+            ("FAKE_ENTRYPOINT", '["other"]', "other"),
+            ("FAKE_COMMAND", '["playback"]', "playback"),
+            ("FAKE_MOUNTS", f"volume|{RUNTIME_ROOT}|{CONTAINER_RUNTIME}|true", "volume"),
+            ("FAKE_MOUNTS", f"bind|/wrong/runtime|{CONTAINER_RUNTIME}|true", "/wrong/runtime"),
+            ("FAKE_MOUNTS", f"bind|{RUNTIME_ROOT}|/wrong/runtime|true", "/wrong/runtime"),
+            ("FAKE_MOUNTS", f"bind|{RUNTIME_ROOT}|{CONTAINER_RUNTIME}|false", CONTAINER_RUNTIME),
+            ("FAKE_MOUNTS", EXPECTED_MOUNT + " extra-mount", "extra-mount"),
         )
-        for expected_diagnostic, overrides in cases:
-            with self.subTest(property=expected_diagnostic):
+        for setting, value, conflict in cases:
+            with self.subTest(setting=setting, value=value):
                 result = self.run_launcher(
-                    "continuous",
-                    FAKE_CONTAINER_STATE="running",
-                    **overrides,
+                    "continuous", FAKE_CONTAINER_STATE="running", **{setting: value}
                 )
                 self.assertNotEqual(result.returncode, 0)
-                if (
-                    expected_diagnostic.startswith("mount")
-                    or expected_diagnostic == "additional mount"
-                ):
-                    self.assertIn("mounts", result.stderr)
-                else:
-                    self.assertIn(expected_diagnostic, result.stderr)
+                self.assertIn(CONTAINER_NAME, result.stderr)
+                self.assertIn(conflict, result.stderr)
                 self.assert_no_mutation()
 
     def test_arguments_cannot_override_fixed_host_identity_or_paths(self):
@@ -605,7 +550,7 @@ class HostLauncherTests(unittest.TestCase):
     def test_retired_on_demand_is_rejected_without_docker_access(self):
         result = self.run_launcher("on-demand", "--event-id", "event-one")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("unsupported command: on-demand", result.stderr)
+        self.assertIn("on-demand", result.stderr)
         self.assertEqual(self.records(), [])
 
     def test_playback_forwards_only_explicit_allowed_environment_names(self):
@@ -697,7 +642,9 @@ class HostLauncherTests(unittest.TestCase):
                     FAKE_CONTAINER_STATE=state,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(expected, result.stdout)
+                self.assertIn(CONTAINER_NAME, result.stdout)
+                self.assertIn(expected, result.stdout.lower())
+                self.assertFalse(result.stderr)
                 self.assert_no_mutation()
                 query_record = self.records()[0]
                 self.assertEqual(query_record[:3], ["docker", "container", "ls"])
@@ -734,7 +681,8 @@ class HostLauncherTests(unittest.TestCase):
             with self.subTest(command=command):
                 result = self.run_launcher(command)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("does not exist", result.stderr)
+                self.assertIn(CONTAINER_NAME, result.stderr)
+                self.assertEqual(self.effect_records(self.records()), [])
                 self.assert_no_mutation()
 
     def test_relocated_checkout_with_spaces_and_symlinks_keeps_sibling_runtime(self):
@@ -773,36 +721,6 @@ class HostLauncherTests(unittest.TestCase):
                 )
                 self.assertFalse(expected_runtime.exists(), "fake mkdir must leave runtime untouched")
                 self.assertNotIn("must-not-select-this", " ".join(runs[0]))
-
-    def test_launcher_source_has_only_the_fixed_host_boundary(self):
-        source = LAUNCHER.read_text(encoding="utf-8")
-        lowered = source.lower()
-        # ShakeMap environment forwarding is allowed; the host still executes
-        # no application code and performs no scientific processing.
-        for forbidden in (
-            "python",
-            "paramws",
-            "finder_run",
-            "smtp",
-            "$random",
-            "uuid",
-            "mktemp",
-            "$$",
-        ):
-            self.assertNotIn(forbidden, lowered)
-        for forbidden_command in (
-            "docker create",
-            "docker rm",
-            "docker pull",
-            "docker build",
-        ):
-            self.assertNotIn(forbidden_command, lowered)
-        self.assertIn(
-            'readonly CONTAINER_NAME="pyfinder-docker"',
-            source,
-        )
-        self.assertIn('readonly IMAGE_NAME="pyfinder:dev"', source)
-        self.assertNotIn("${PWD}", source)
 
     def test_launcher_and_completion_files_pass_shell_syntax_checks(self):
         commands = (

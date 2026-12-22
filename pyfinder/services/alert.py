@@ -14,8 +14,18 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import smtplib
 import ssl
+
+from pyfinder.pyfinderconfig import (
+    EMSC_FELT_REPORT_SERVICE,
+    ESM_SHAKEMAP_SERVICE,
+    RRSM_PEAK_MOTION_SERVICE,
+    USGS_DYFI_SERVICE,
+    USGS_SHAKEMAP_SERVICE,
+)
+from pyfinder.services.alert_evidence import provider_summary
 
 
 @dataclass(frozen=True)
@@ -118,13 +128,84 @@ def load_alert_settings(path=None):
         raise ValueError("Alert configuration is invalid; check the documented JSON settings") from None
 
 
-def render_message(settings, diagnostic, attachments, *, message_id=None):
-    """Build readable text and HTML from the shared diagnostic projection.
+def email_attachment(name):
+    """Apply the same exclusions to raw bundle names and queued email filenames.
 
-    Workflow outcome and native outcome are distinct. Observation timestamps
-    describe monitoring, never the earthquake origin. Unknown fields remain in
-    the attached machine report instead of leaking into the human-facing body.
+    The full service observation embeds provenance, including host paths and
+    helper output. Keep it with the original logs and provenance on the host.
     """
+    return not name.endswith((
+        ".log", "provenance.json", "observation.json", "event.xml",
+        "event_dat.xml", "rupture.json", "product-manifest.json",
+    ))
+
+
+def _alert_subject(diagnostic, context):
+    """Use the provider snapshot for this update, independent of FinDer results."""
+    event_id = context.get("event_id") or diagnostic.get("source_event_id")
+    if not event_id:
+        # Older queued reports only retained the scheduled calculation ID.
+        event_id = re.sub(r"_t[0-9]{5,}$", "", str(diagnostic.get("event_id") or ""))
+    region = context.get("region")
+
+    def field(value, fallback):
+        if value is None:
+            return fallback
+        # The region is external text. Keep it on a single email header line.
+        return " ".join(str(value).split()) or fallback
+
+    magnitude = field(context.get("magnitude"), "")
+    return " ".join((
+        "pyFinder", field(event_id, "Event ID unavailable"),
+        f"M{magnitude}" if magnitude else "Magnitude unavailable",
+        field(region, "Region unavailable"),
+    ))
+
+
+def _service_rows(context):
+    """Describe observations before merging, independently of the local map job."""
+    services = {
+        ESM_SHAKEMAP_SERVICE: "ESM ShakeMap",
+        RRSM_PEAK_MOTION_SERVICE: "RRSM peak motion",
+        EMSC_FELT_REPORT_SERVICE: "EMSC felt reports",
+        USGS_SHAKEMAP_SERVICE: "USGS ShakeMap stations",
+        USGS_DYFI_SERVICE: "USGS DYFI",
+    }
+    labels = {
+        "success": "Success",
+        "partial": "Partial success",
+        "failed": "Failed",
+        "empty": "No usable data",
+        "disabled": "Disabled in settings",
+        "not_contacted": "Not contacted",
+        "unavailable": "N/A",
+    }
+    summary = dict(context.get("service_summary") or {})
+    # Some queued alerts already have complete USGS outcomes but predate
+    # service_summary. Use their recorded results without requerying anyone.
+    for key, outcome in (context.get("usgs_provider_outcomes") or {}).items():
+        if key not in summary:
+            summary[key] = provider_summary(outcome)
+    legacy = {ESM_SHAKEMAP_SERVICE: "ESM_status", RRSM_PEAK_MOTION_SERVICE: "RRSM_status"}
+    for key in dict.fromkeys([*services, *summary]):
+        result = summary.get(key)
+        status = "N/A"
+        count = None
+        if result is not None:
+            status = labels.get(result.get("status"), "N/A")
+            if result.get("status") == "unavailable" and result.get("status_code") == 200:
+                status = "Responded, data not checked"
+            count = result.get("normalized_count")
+        elif key in legacy and context.get(legacy[key]):
+            # Older snapshots record HTTP status alone. Never infer counts
+            # or today's enabled services from those historical records.
+            old = context[legacy[key]]
+            status = "Responded, usable data unknown" if old == "Success" else "N/A"
+        yield (services.get(key, key), status, str(count) if count is not None else "—")
+
+
+def render_message(settings, diagnostic, attachments, *, message_id=None, host_free_bytes=None):
+    """Render the same three sections in both formats. Keep diagnostics in JSON."""
     event_id = str(diagnostic.get("event_id") or "Unavailable")
     outcome = str(diagnostic.get("final_outcome") or diagnostic.get("status") or "UNKNOWN")
     if any(character in event_id + outcome for character in "\r\n"):
@@ -133,117 +214,150 @@ def render_message(settings, diagnostic, attachments, *, message_id=None):
     def known(value):
         return "Unavailable" if value is None or value == "" else str(value)
 
-    def utc_time(value):
+    def utc_time(value, *, epoch=False):
         if value is None:
             return "Unavailable"
         try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if epoch:
+                parsed = datetime.fromtimestamp(value, timezone.utc)
+            else:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
             if parsed.tzinfo is None:
                 return "Unavailable (source timezone unspecified)"
-            return parsed.astimezone(timezone.utc).isoformat()
-        except (TypeError, ValueError):
+            return parsed.astimezone(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
+        except (TypeError, ValueError, OverflowError, OSError):
             return "Unavailable (invalid source timestamp)"
 
-    def native_execution(value):
-        if not isinstance(value, dict):
-            return "No native execution evidence"
-        signal = "None reported" if "signal" in value and value["signal"] is None else known(value.get("signal"))
-        return (f"Started: {known(value.get('started'))}; "
-                f"exit code: {known(value.get('exit_code'))}; signal: {signal}")
-
-    requested = diagnostic.get("initial_configuration") or diagnostic.get("requested_configuration")
-    overview = [
-        ("Calculation", event_id),
-        ("Final workflow outcome", outcome),
-        ("ShakeMap job outcome", known(diagnostic.get("status"))),
-        ("Native execution", native_execution(diagnostic.get("native_outcome"))),
-        ("Requested configuration", known(requested)),
-        ("Service-selected configuration", known(diagnostic.get("selected_configuration"))),
-        ("Configuration materialized", known(diagnostic.get("materialized"))),
-        ("Native sequence", known(diagnostic.get("internal_sequence"))),
-        ("Observed at (UTC)", utc_time(diagnostic.get("observed_at"))),
-    ]
-    if diagnostic.get("fallback_reason"):
-        overview.append(("Reason for global fallback", diagnostic["fallback_reason"]))
-    for key, label in (("phase", "Stage"), ("reason", "Reason"), ("action", "Operator action"),
-                       ("local_error", "Caller diagnostic")):
-        if diagnostic.get(key):
-            overview.append((label, str(diagnostic[key])))
-
-    sections = [("Calculation outcome", overview)]
     context = diagnostic.get("event_context") or {}
-    earthquake = []
-    if "origin_time_epoch" in diagnostic:
-        earthquake.append(("Earthquake origin (UTC)", datetime.fromtimestamp(
-            diagnostic["origin_time_epoch"], timezone.utc,
-        ).isoformat()))
-    elif context.get("origin_time") is not None:
-        earthquake.append(("Earthquake origin (UTC)", utc_time(context["origin_time"])))
-    for key, label in (("latitude", "Latitude"), ("longitude", "Longitude"),
-                       ("depth", "Depth (km)"), ("magnitude", "Magnitude"),
-                       ("magnitude_type", "Magnitude type"), ("region", "Region"),
-                       ("current_delay", "Scheduled delay (minutes)"),
-                       ("ESM_status", "ESM acquisition"), ("RRSM_status", "RRSM acquisition")):
-        if context.get(key) is not None:
-            earthquake.append((label, str(context[key])))
-    sections.append(("Authoritative earthquake and scheduled update",
-                     earthquake or [("Summary", "Unavailable for this attempt")]))
-
-    selected = diagnostic.get("finder_solution")
-    if selected is None:
-        sections.append(("Selected FinDer solution", [("Summary", "Unavailable for this attempt")]))
+    selected = diagnostic.get("finder_solution") or {}
+    fields = (("magnitude", "Magnitude"), ("latitude", "Latitude"),
+              ("longitude", "Longitude"), ("depth", "Depth (km)"))
+    if selected:
+        assigned = utc_time(selected.get("finder_origin_time_epoch"), epoch=True)
+        finder = [("FinDer origin time (UTC)", assigned)]
+        finder.extend((label, known(selected.get(key))) for key, label in fields)
     else:
-        sections.append(("Selected FinDer solution", [
-            ("Source", "Selected FinDer solution returned by the manager"),
-            ("Physical origin (authoritative earthquake, UTC)", utc_time(selected.get("physical_origin_time"))),
-            ("Latitude", known(selected.get("latitude"))),
-            ("Longitude", known(selected.get("longitude"))),
-            ("Depth (km)", known(selected.get("depth"))),
-            ("Magnitude", known(selected.get("magnitude"))),
-        ]))
+        finder = [("Solution", "Unavailable for this attempt")]
+    if any(name.endswith("finder_rupture_list_0") for name in attachments):
+        finder.append(("Rupture geometry", "Attached in finder_rupture_list_0"))
 
-    attempts = []
-    for index, attempt in enumerate(diagnostic.get("attempts") or []):
-        description = (
-            f"requested {known(attempt.get('requested_configuration'))}; "
-            f"selected {known(attempt.get('selected_configuration'))}; "
-            f"materialized {known(attempt.get('materialized'))}; "
-            f"job {known(attempt.get('status'))}; sequence {known(attempt.get('internal_sequence'))}; "
-            + native_execution(attempt.get("native_outcome"))
-        )
-        if attempt.get("reason"):
-            description += "; " + str(attempt["reason"])
-        attempts.append((f"Attempt {index + 1}", description))
-    if attempts:
-        sections.append(("Calculation attempts", attempts))
+    # FinDer's internal identifier is a processing time. Only authoritative
+    # earthquake metadata can supply the physical origin displayed here.
+    if "origin_time_epoch" in diagnostic:
+        origin = utc_time(diagnostic["origin_time_epoch"], epoch=True)
+    else:
+        origin = utc_time(context.get("origin_time") or selected.get("physical_origin_time"))
+    earthquake = [("Origin (UTC)", origin)]
+    earthquake.extend((label, known(context.get(key))) for key, label in fields)
+    if context.get("magnitude_type"):
+        earthquake.insert(2, ("Magnitude type", str(context["magnitude_type"])))
+    if context.get("region"):
+        earthquake.append(("Region", str(context["region"])))
 
-    evidence = [("Attached", ", ".join(attachments) or "No native/input attachments available")]
-    for index, bundle in enumerate(diagnostic.get("evidence") or []):
-        if bundle.get("unavailable"):
-            evidence.append((f"Evidence bundle {index + 1} unavailable", ", ".join(bundle["unavailable"])))
-    sections.append(("Evidence", evidence))
+    def minutes(value):
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        return f"{value} minute" if value == 1 else f"{value} minutes"
 
-    plain_sections = ["PyFinder terminal calculation report"]
-    html_sections = ["<html><body><h1>PyFinder terminal calculation report</h1>"]
-    for title, entries in sections:
-        plain_sections.append(title + "\n" + "\n".join(f"{label}: {value}" for label, value in entries))
-        html_sections.append("<h2>" + html.escape(title) + "</h2><dl>")
-        for label, value in entries:
-            html_sections.append("<dt>" + html.escape(label) + "</dt><dd>" + html.escape(str(value)) + "</dd>")
-        html_sections.append("</dl>")
-    footer = "Do not reply to this email. Contact your EEW support group."
-    plain_sections.append(footer)
-    html_sections.append("<p>" + footer + "</p></body></html>")
+    header = []
+    if context.get("current_delay") is not None:
+        # Both keys hold the next scheduled offset, never a countdown from
+        # delivery. A final update has an explicit null, unlike older records.
+        following = "Unknown"
+        for key in ("nominal_next_delay", "minutes_until_next_update"):
+            if key in context:
+                following = minutes(context[key]) if context[key] is not None else "None scheduled"
+                break
+        header.append(f"Scheduled delay: {minutes(context['current_delay'])} · Next delay: {following}")
+    header.append(f"PyFinder {event_id} · {outcome}")
+    updates = []
+    # Local workflow completion and the ShakeMap service can disagree.
+    # A fallback to global deserves a visible explanation even on success.
+    if diagnostic.get("fallback_reason"):
+        updates.append(f"Global fallback: {diagnostic['fallback_reason']}")
+    for key in ("reason", "local_error"):
+        if diagnostic.get(key):
+            updates.append(str(diagnostic[key]))
+
+    plain = [*header, *updates]
+    # Set the size on tables and headings too. Mail clients often give these
+    # their own default sizes even when the body declares a font.
+    font = "font-family:Arial,sans-serif;font-size:11pt;line-height:1.4"
+    rich = [f'<html><body style="{font};color:#183240;max-width:640px">']
+    header_text = "<br>".join(html.escape(line) for line in header)
+    rich.append(f'<div style="{font};font-weight:normal;margin:0 0 12pt">{header_text}</div>')
+    rich.extend(f"<p>{html.escape(line)}</p>" for line in updates)
+
+    def section(heading, rows, headers=()):
+        plain.append("\n" + heading)
+        rich.append(f'<h2 style="{font};color:#125d56;margin:12pt 0 4pt">{html.escape(heading)}</h2>')
+        rich.append(f'<table width="100%" cellpadding="6" cellspacing="0" style="{font};text-align:left">')
+        if headers:
+            rich.append('<tr bgcolor="#e5efee">' + "".join(
+                f'<th scope="col" align="left">{html.escape(text)}</th>' for text in headers
+            ) + "</tr>")
+        for row in rows:
+            line = f"{row[0]}: {row[1]}"
+            if len(row) == 3 and row[2] != "—":
+                unit = "observation" if row[2] == "1" else "observations"
+                line += f" ({row[2]} {unit})"
+            plain.append(line)
+            rich.append(f'<tr><th scope="row" align="left">{html.escape(row[0])}</th>')
+            rich.extend(f"<td>{html.escape(value)}</td>" for value in row[1:])
+            rich.append("</tr>")
+        rich.append("</table>")
+
+    section("FinDer solution", finder)
+    section("Authoritative earthquake parameters", earthquake)
+    services = list(_service_rows(context))
+    job = diagnostic.get("status") or "N/A"
+    if context.get("collection_started") is False:
+        job = "Not run"
+    if job != "N/A" and diagnostic.get("materialized") and diagnostic.get("selected_configuration"):
+        job += f" ({diagnostic['selected_configuration']})"
+    services.append(("Local ShakeMap calculation", job, "—"))
+    section("Service summary", services, ("Service", "Status", "Observations"))
+
+    if host_free_bytes is None:
+        remaining = "N/A"
+    elif host_free_bytes < 1024**3:
+        remaining = f"{host_free_bytes / 1024**2:.1f} MiB"
+    else:
+        remaining = f"{host_free_bytes / 1024**3:,.1f} GiB"
+    notes = [f"Host disk space remaining: {remaining}."]
+    if context.get("collection_started") is False:
+        notes.append("This update stopped before PyFinder could request observations.")
+    if any(row[1] == "N/A" for row in services):
+        notes.append("N/A in the service summary means PyFinder could not confirm "
+                     "the result for this update. The service may be working normally.")
+    if any(row[2] != "—" for row in services):
+        notes.append("Counts show usable observations before merging data from different services.")
+    paragraphs = [
+        " ".join(notes),
+        "Do not reply to this email. Contact your EEW support group.",
+    ]
+    plain.extend(["", "Note", "\n\n".join(paragraphs)])
+    rich.append(
+        '<div style="margin-top:14pt;padding:8pt 10pt;border-left:3px solid #52847f;'
+        'background-color:#f2f6f6;color:#354c52;font-size:8pt;line-height:1.5">'
+        '<strong>Note</strong>'
+    )
+    for paragraph in paragraphs:
+        rich.append(f'<p style="font-size:8pt;margin:4pt 0 0">{html.escape(paragraph)}</p>')
+    rich.append("</div></body></html>")
 
     message = EmailMessage()
     message["From"] = settings.sender
     message["To"] = settings.sender
-    message["Subject"] = settings.subject or f"PyFinder {event_id}: {outcome}"
+    # Older configuration files can contain a fixed subject. The provider
+    # identity now applies to every audience and every workflow outcome.
+    message["Subject"] = _alert_subject(diagnostic, context)
     message["Message-ID"] = message_id or make_msgid()
-    message.set_content("\n\n".join(plain_sections))
-    message.add_alternative("".join(html_sections), subtype="html")
+    message.set_content("\n".join(plain))
+    message.add_alternative("".join(rich), subtype="html")
     for name, contents in attachments.items():
-        message.add_attachment(contents, maintype="application", subtype="octet-stream", filename=name)
+        if email_attachment(name):
+            message.add_attachment(contents, maintype="application", subtype="octet-stream", filename=name)
     message.add_attachment(json.dumps(diagnostic, indent=2).encode(), maintype="application",
                            subtype="json", filename="calculation-report.json")
     return message

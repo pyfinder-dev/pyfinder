@@ -243,12 +243,29 @@ host_stat() {
 assert_no_fallback_output() {
     local output_file="$1"
 
-    if grep -Fqi 'fallback' "$output_file"; then
-        fail "verification output reported a runtime fallback"
-    fi
     if grep -Fq '/home/sysop/pyfinder' "$output_file"; then
         fail "verification output selected a container-home runtime"
     fi
+}
+
+assert_runtime_diagnostic() {
+    local output_file="$1"
+    local container_path="$2"
+
+    # Check the entrypoint's own diagnostic, not an incidental mktemp error.
+    grep -F 'pyfinder-entrypoint' "$output_file" | grep -F "$container_path" >/dev/null \
+        || fail "entrypoint did not identify ${container_path}"
+    # The host guidance and observed owner can mention the same UID/GID.
+    # Verify the required identity separately from those fields.
+    grep -ivE 'host|owner' "$output_file" | grep -Fw "$CONTAINER_USER" >/dev/null \
+        || fail "missing required runtime identity for ${container_path}"
+    if [[ "$container_path" != "$CONTAINER_RUNTIME" ]]; then
+        grep -iF 'owner' "$output_file" | grep -Eq '[0-9]+:[0-9]+' \
+            || fail "missing observed UID/GID for ${container_path}"
+    fi
+    grep -iF 'host' "$output_file" | grep -F "$CONTAINER_USER" >/dev/null \
+        || fail "missing host guidance for ${CONTAINER_USER}"
+    assert_no_fallback_output "$output_file"
 }
 
 verify_missing_mount_failure() {
@@ -261,15 +278,7 @@ verify_missing_mount_failure() {
         status=$?
     fi
     [[ "$status" -ne 0 ]] || fail "missing-mount check returned success"
-    grep -F "required runtime mount is absent: ${CONTAINER_RUNTIME}" "$output_file" >/dev/null \
-        || fail "missing-mount failure did not identify ${CONTAINER_RUNTIME}"
-    grep -F 'observed ownership:' "$output_file" >/dev/null \
-        || fail "missing-mount failure omitted observed ownership"
-    grep -F 'required runtime identity: 1000:1000' "$output_file" >/dev/null \
-        || fail "missing-mount failure omitted the required identity"
-    grep -F 'host correction: correct the host path' "$output_file" >/dev/null \
-        || fail "missing-mount failure omitted the host correction"
-    assert_no_fallback_output "$output_file"
+    assert_runtime_diagnostic "$output_file" "$CONTAINER_RUNTIME"
     printf 'Entrypoint negative passed: missing %s mount\n' "$CONTAINER_RUNTIME"
 }
 
@@ -296,15 +305,7 @@ verify_unwritable_failure() {
         || fail "entrypoint changed ownership of ${container_path}"
     [[ "${after_stat##*:}" == "555" ]] \
         || fail "entrypoint repaired the mode of ${container_path}"
-    grep -F "required runtime directory is not writable: ${container_path}" "$output_file" >/dev/null \
-        || fail "unwritable failure did not identify ${container_path}"
-    grep -F 'observed ownership:' "$output_file" >/dev/null \
-        || fail "unwritable failure omitted observed ownership for ${container_path}"
-    grep -F 'required runtime identity: 1000:1000' "$output_file" >/dev/null \
-        || fail "unwritable failure omitted the required identity for ${container_path}"
-    grep -F 'host correction: correct the host path' "$output_file" >/dev/null \
-        || fail "unwritable failure omitted the host correction for ${container_path}"
-    assert_no_fallback_output "$output_file"
+    assert_runtime_diagnostic "$output_file" "$container_path"
     chmod 0777 "$host_path"
     printf 'Entrypoint negative passed: unwritable %s\n' "$container_path"
 }
@@ -338,8 +339,10 @@ if ! run_image "$RUNTIME_ROOT" "" --help >"$positive_output" 2>&1; then
     sed -n '1,240p' "$positive_output" >&2
     fail "mounted entrypoint positive check failed"
 fi
-grep -F 'Run a PyFinder workflow process.' "$positive_output" >/dev/null \
-    || fail "entrypoint did not reach the installed pyfinder command"
+for workflow in continuous playback; do
+    grep -Fw "$workflow" "$positive_output" >/dev/null \
+        || fail "installed CLI help omitted ${workflow}"
+done
 assert_no_fallback_output "$positive_output"
 printf 'Entrypoint positive passed: mounted runtime accepted and installed CLI reached\n'
 

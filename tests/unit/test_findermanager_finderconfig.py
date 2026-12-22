@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests.unit.diagnostics import assert_logged
+
 
 # ParamWS initializes its package logger during import. Keep that dependency
 # side effect out of the repository just as the existing ParamWS boundary tests
@@ -269,10 +271,7 @@ class FinDerManagerFinderConfigTests(unittest.TestCase):
 
         self.assertIsNone(result)
         logger.critical.assert_called_once()
-        self.assertIn(
-            "authoritative EMSC alert context",
-            logger.critical.call_args.args[0],
-        )
+        assert_logged(logger.critical, "event-1")
         selector_builder.assert_not_called()
         rrsm_client.assert_not_called()
         esm_client.assert_not_called()
@@ -291,17 +290,6 @@ class FinDerManagerFinderConfigTests(unittest.TestCase):
         self.assertEqual(manager.entry_kind, manager.ALERT_BACKED)
         self.assertIsNone(manager.process_event("event-1"))
         logger.critical.assert_called_once()
-
-    def test_explicit_on_demand_entry_remains_reachable(self):
-        manager = self.construct_manager(
-            logger=mock.Mock(),
-            selector_builder=mock.Mock(),
-            finder_configuration_name="global",
-            finder_configuration={"DATA_FOLDER": "global-data"},
-        )
-
-        self.assertEqual(manager.entry_kind, manager.ON_DEMAND)
-        self.assertIsNone(manager.event_context)
 
     def test_partial_handoff_is_ignored_and_resolution_remains_deferred(self):
         supplied_mapping = {"DATA_FOLDER": "must-not-be-used"}
@@ -429,6 +417,8 @@ class FinDerManagerFinderConfigTests(unittest.TestCase):
                     finder_configuration=configuration,
                 )
 
+                self.assertEqual(manager.entry_kind, manager.ON_DEMAND)
+                self.assertIsNone(manager.event_context)
                 executable_type = self.exercise_executable_boundary(manager)
 
                 selector_builder.assert_not_called()

@@ -5,10 +5,11 @@ import json
 import hashlib
 import logging
 from pathlib import Path
+import shutil
 import sqlite3
 import threading
 
-from pyfinder.services.alert import deliver_message, render_message
+from pyfinder.services.alert import deliver_message, email_attachment, render_message
 from pyfinder.services.alert_evidence import read_regular, identity
 
 
@@ -25,6 +26,9 @@ class AlertService:
         database = Path(db_path)
         if not database.is_absolute() or str(db_path) == ":memory:":
             raise ValueError("Alert ledger requires an explicit absolute database path")
+        # Continuous and playback state both live on the host's runtime
+        # mount. The container root can report a different disk entirely.
+        self._state_directory = database.parent
         self.evidence_store = evidence_store
         self.settings = settings
         self.logger = logger or logging.getLogger(__name__)
@@ -81,11 +85,10 @@ class AlertService:
         ).fetchall()
         bundles = [json.loads(row["bundle"]) for row in attempts]
         finder = self.evidence_store.load("finder:" + execution_id)
-        if finder is not None:
-            bundles.insert(0, finder)
         summary = self.evidence_store.load("finder-summary:" + execution_id)
-        if summary is not None:
-            bundles.insert(1 if finder is not None else 0, summary)
+        output = self.evidence_store.load("finder-output:" + execution_id)
+        finder_bundles = [item for item in (finder, summary, output) if item is not None]
+        bundles = finder_bundles + bundles
         report = dict(diagnostic)
         if summary is not None:
             report["finder_solution"] = json.loads(read_regular(
@@ -113,10 +116,10 @@ class AlertService:
             # Required native artifacts belong to the final attempt, not a
             # preceding regional failure; original FinDer input belongs to both.
             names = set(bundles[-1]["files"]) if bundles else set()
-            if finder is not None:
-                names.update(finder["files"])
-            if summary is not None:
-                names.update(summary["files"])
+            for item in finder_bundles:
+                names.update(item["files"])
+            names = {name for name in names if email_attachment(name)}
+            names.add("calculation-report.json")
             missing = set(audience["required_attachments"]) - names
             state = "BLOCKED" if missing else "PENDING"
             if suppressed:
@@ -159,14 +162,29 @@ class AlertService:
                 payload = json.loads(row["payload"])
                 if payload["audience_identity"] != self._audience_identity(audience):
                     raise ValueError("Queued audience settings changed")
+                # A queued message can predate the current attachment policy.
+                # Never silently drop something this audience requires.
+                if not all(email_attachment(name) for name in audience["required_attachments"]):
+                    raise ValueError("Required attachment is retained only on the server")
                 attachments = {}
                 for index, bundle in enumerate(payload["bundles"]):
                     for name, expected in bundle["files"].items():
+                        if not email_attachment(name):
+                            continue
                         contents = read_regular(Path(bundle["directory"]) / name)
                         if identity(contents) != expected:
                             raise ValueError("Retained attachment changed")
                         attachments[f"attempt-{index + 1}-{name}"] = contents
-                message = render_message(self.settings, payload["diagnostic"], attachments, message_id=row["message_id"])
+                # Measure at delivery, including for messages queued before a
+                # restart. A missing disk reading must never block an alert.
+                try:
+                    free_bytes = shutil.disk_usage(self._state_directory).free
+                except OSError:
+                    free_bytes = None
+                message = render_message(
+                    self.settings, payload["diagnostic"], attachments,
+                    message_id=row["message_id"], host_free_bytes=free_bytes,
+                )
             except Exception:
                 result = {"state": "BLOCKED", "reason": "Message evidence or audience unavailable"}
             else:

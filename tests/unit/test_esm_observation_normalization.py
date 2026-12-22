@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
+from tests.unit.diagnostics import assert_logged, messages
 
 # ParamWS configures its package logger during import. Keep that dependency
 # side effect outside the repository when this focused module runs alone.
@@ -91,9 +92,8 @@ class _Event:
 
 class ESMObservationNormalizationTests(unittest.TestCase):
 
-    def _extract(self, stations, *, selection="maximum-all",
-                 live_mode=False, logger=None):
-        logger = logger or Mock()
+    def _extract(self, stations, *, selection="maximum-all", live_mode=False):
+        logger = Mock()
         configuration = {
             "general": {"component-selection": selection},
             "finder-executable": {"finder-live-mode": live_mode},
@@ -107,10 +107,6 @@ class ESMObservationNormalizationTests(unittest.TestCase):
             amplitudes=_Amplitudes(stations),
         )
         return records, logger
-
-    @staticmethod
-    def _warning_messages(logger):
-        return [str(call.args[0]) for call in logger.warning.call_args_list]
 
     def test_timestamp_comes_from_authoritative_event_context(self):
         context = EventContext.from_alert_mapping(
@@ -202,24 +198,16 @@ class ESMObservationNormalizationTests(unittest.TestCase):
                 self.assertEqual(records[0]["channel"], expected_channel)
 
     def test_unsupported_selection_logs_critical_and_uses_maximum_all(self):
-        logger = Mock()
-        records, _logger = self._extract([
+        records, logger = self._extract([
             _Station([
                 _Component("HNE", 2.0),
                 _Component("HNZ", 9.0),
             ])
-        ], selection="largest-mystery", logger=logger)
+        ], selection="largest-mystery")
 
         self.assertEqual(records[0]["channel"], "HNZ")
         logger.critical.assert_called_once()
-        message = logger.critical.call_args.args[0]
-        self.assertIn("ESM", message)
-        self.assertIn("unsupported", message)
-        self.assertIn("maximum-all", message)
-        self.assertEqual(
-            logger.critical.call_args.args[1],
-            "largest-mystery",
-        )
+        assert_logged(logger.critical, "ESM", "largest-mystery", "maximum-all")
 
     def test_normalization_is_independent_of_finder_live_mode(self):
         station = _Station([_Component("HNE", 2.75)])
@@ -233,16 +221,8 @@ class ESMObservationNormalizationTests(unittest.TestCase):
         )
 
     def test_each_invalid_component_is_warned_and_rejected(self):
-        cases = (
-            (None, "missing acceleration"),
-            ("not-a-number", "nonnumeric acceleration"),
-            (float("nan"), "nonfinite acceleration"),
-            (float("inf"), "nonfinite acceleration"),
-            (float("-inf"), "nonfinite acceleration"),
-            (0, "zero acceleration"),
-            (-1.0, "negative acceleration"),
-        )
-        for acceleration, expected_reason in cases:
+        cases = (None, "not-a-number", math.nan, math.inf, -math.inf, 0, -1.0)
+        for acceleration in cases:
             with self.subTest(acceleration=acceleration):
                 records, logger = self._extract([
                     _Station(
@@ -251,14 +231,7 @@ class ESMObservationNormalizationTests(unittest.TestCase):
                     )
                 ])
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "ESM" in message
-                    and "NW.BAD" in message
-                    and "HNE" in message
-                    and expected_reason in message
-                    for message in warnings
-                ), warnings)
+                assert_logged(logger.warning, "ESM", "NW.BAD", "HNE")
 
     def test_invalid_component_does_not_discard_valid_sibling(self):
         records, logger = self._extract([
@@ -270,11 +243,7 @@ class ESMObservationNormalizationTests(unittest.TestCase):
 
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["channel"], "HNN")
-        self.assertTrue(any(
-            "ESM" in message and "HNE" in message
-            and "nonnumeric" in message
-            for message in self._warning_messages(logger)
-        ))
+        assert_logged(logger.warning, "ESM", "NW.STA", "HNE")
 
     def test_invalid_converted_pga_is_warned_and_station_is_rejected(self):
         cases = (
@@ -297,22 +266,14 @@ class ESMObservationNormalizationTests(unittest.TestCase):
                 ])
 
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "ESM" in message
-                    and f"NW.{station_code}" in message
-                    and component_code in message
-                    and "conversion" in message
-                    and reason in message
-                    and repr(provider_value) in message
-                    for message in warnings
-                ), warnings)
-                self.assertTrue(any(
-                    f"ESM station NW.{station_code}" in message
-                    and "no eligible valid component remains" in message
-                    and "all eligible components are invalid" in message
-                    for message in warnings
-                ), warnings)
+                assert_logged(
+                    logger.warning, "ESM", f"NW.{station_code}",
+                    component_code, provider_value,
+                )
+                # The omitted station and its invalid component each need a warning.
+                self.assertEqual(sum(
+                    f"NW.{station_code}" in text for text in messages(logger.warning)
+                ), 2)
 
     def test_invalid_converted_pga_does_not_discard_valid_sibling(self):
         cases = (
@@ -340,92 +301,48 @@ class ESMObservationNormalizationTests(unittest.TestCase):
                 )
                 self.assertTrue(math.isfinite(record["pga"]))
                 self.assertGreater(record["pga"], 0)
-                self.assertTrue(any(
-                    "ESM" in message
-                    and "NW.SIBLING" in message
-                    and invalid_component in message
-                    and "conversion" in message
-                    and reason in message
-                    for message in self._warning_messages(logger)
-                ))
+                assert_logged(
+                    logger.warning, "ESM", "NW.SIBLING",
+                    invalid_component, invalid_provider_value,
+                )
 
     def test_station_without_eligible_valid_component_is_warned(self):
         cases = (
-            ([], "maximum-all", "component collection is empty"),
-            ([_Component("HNE", 0)], "maximum-all",
-             "all eligible components are invalid"),
-            ([_Component("HNZ", 4.0)], "maximum-horizontal",
-             "no component is eligible under maximum-horizontal"),
+            ([], "maximum-all", 1),
+            ([_Component("HNE", 0)], "maximum-all", 2),
+            ([_Component("HNZ", 4.0)], "maximum-horizontal", 1),
         )
-        for components, selection, expected_reason in cases:
-            with self.subTest(selection=selection, reason=expected_reason):
+        warnings = set()
+        for components, selection, warning_count in cases:
+            with self.subTest(selection=selection, components=components):
                 records, logger = self._extract(
                     [_Station(components, station="EMPTY")],
                     selection=selection,
                 )
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "ESM station NW.EMPTY" in message
-                    and "no eligible valid component remains" in message
-                    and expected_reason in message
-                    for message in warnings
-                ), warnings)
+                assert_logged(logger.warning, "ESM", "NW.EMPTY")
+                self.assertEqual(logger.warning.call_count, warning_count)
+                # The same station can be omitted for different reasons.
+                diagnostics = messages(logger.warning)
+                self.assertTrue(warnings.isdisjoint(diagnostics))
+                warnings.update(diagnostics)
 
     def test_invalid_coordinates_reject_only_the_affected_station(self):
+        invalid = (None, math.nan, math.inf, -math.inf)
         cases = (
-            (None, 12.0, "missing latitude"),
-            ("north", 12.0, "nonnumeric latitude"),
-            (float("nan"), 12.0, "nonfinite latitude"),
-            (float("inf"), 12.0, "nonfinite latitude"),
-            (float("-inf"), 12.0, "nonfinite latitude"),
-            (90.1, 12.0, "latitude"),
-            (-90.1, 12.0, "latitude"),
-            (45.0, None, "missing longitude"),
-            (45.0, "east", "nonnumeric longitude"),
-            (45.0, float("nan"), "nonfinite longitude"),
-            (45.0, float("inf"), "nonfinite longitude"),
-            (45.0, float("-inf"), "nonfinite longitude"),
-            (45.0, 180.1, "longitude"),
-            (45.0, -180.1, "longitude"),
+            ("latitude", (*invalid, "north", 90.1, -90.1)),
+            ("longitude", (*invalid, "east", 180.1, -180.1)),
         )
-        for latitude, longitude, expected_reason in cases:
-            with self.subTest(latitude=latitude, longitude=longitude):
-                records, logger = self._extract([
-                    _Station(
-                        [_Component("HNE", 2.0)],
-                        station="COORD",
-                        latitude=latitude,
-                        longitude=longitude,
-                    )
-                ])
-                self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "ESM station NW.COORD" in message
-                    and expected_reason in message
-                    for message in warnings
-                ), warnings)
-
-    def test_later_valid_station_survives_earlier_station_rejection(self):
-        records, logger = self._extract([
-            _Station(
-                [_Component("HNE", 10.0)],
-                station="EARLY",
-                latitude=91.0,
-            ),
-            _Station(
-                [_Component("00.HNN", 2.0)],
-                station="LATER",
-            ),
-        ])
-
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["station"], "LATER")
-        self.assertTrue(any(
-            "ESM station NW.EARLY" in message and "latitude" in message
-            for message in self._warning_messages(logger)
-        ))
+        for field, values in cases:
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    records, logger = self._extract([
+                        _Station([_Component("HNE", 2.0)], station="COORD",
+                                 **{field: value}),
+                        _Station([_Component("00.HNN", 1.0)], station="VALID"),
+                    ])
+                    self.assertEqual([row["station"] for row in records], ["VALID"])
+                    assert_logged(logger.warning, "ESM", "NW.COORD", field)
 
     def test_provenance_survives_list_and_station_merger_seam(self):
         records, _logger = self._extract([

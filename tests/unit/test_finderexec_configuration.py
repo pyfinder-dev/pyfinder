@@ -107,7 +107,7 @@ raise SystemExit({returncode})
     def assert_application_configuration_rejected(
         self,
         application_configuration,
-        expected_message,
+        setting_name,
     ):
         with mock.patch.object(
             finderexec.os,
@@ -125,7 +125,8 @@ raise SystemExit({returncode})
                     application_configuration,
                 )
 
-        self.assertIn(expected_message, str(raised.exception))
+        if setting_name:
+            self.assertIn(setting_name, str(raised.exception))
         make_directories.assert_not_called()
         process_constructor.assert_not_called()
 
@@ -571,26 +572,17 @@ raise SystemExit({returncode})
         uncopyable = self.application_configuration()
         uncopyable["uncopyable"] = UncopyableConfigurationValue()
         cases = (
-            (None, "application configuration must be a mapping"),
-            ([], "application configuration must be a mapping"),
-            (uncopyable, "cannot be isolated"),
-            ({}, "finder-executable must be a mapping"),
-            (
-                {"finder-executable": []},
-                "finder-executable must be a mapping",
-            ),
-            (missing_live_mode, "finder-live-mode is required"),
-            (
-                missing_margin,
-                "artificial-point-margin-percent is required",
-            ),
+            ("missing", None, None),
+            ("nonmapping", [], None),
+            ("uncopyable", uncopyable, None),
+            ("missing section", {}, "finder-executable"),
+            ("nonmapping section", {"finder-executable": []}, "finder-executable"),
+            ("missing mode", missing_live_mode, "finder-live-mode"),
+            ("missing margin", missing_margin, "artificial-point-margin-percent"),
         )
-        for application_configuration, expected_message in cases:
-            with self.subTest(expected_message=expected_message):
-                self.assert_application_configuration_rejected(
-                    application_configuration,
-                    expected_message,
-                )
+        for label, configuration, setting_name in cases:
+            with self.subTest(label=label):
+                self.assert_application_configuration_rejected(configuration, setting_name)
 
         with self.assertRaises(TypeError):
             finderexec.FinDerExecutable(

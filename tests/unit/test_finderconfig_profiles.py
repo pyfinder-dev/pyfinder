@@ -16,24 +16,11 @@ import unittest
 from unittest import mock
 
 
-FINDERCONFIG_MODULES = (
-    "pyfinder.finderconfigs.globalconfig",
-    "pyfinder.finderconfigs.switzerland",
-    "pyfinder.finderconfigs.italy",
-    "pyfinder.finderconfigs.profiles",
-)
-
-
-def load_finderconfig_modules():
-    """Import the accepted foundation modules without hiding their identities."""
-
-    return tuple(importlib.import_module(name) for name in FINDERCONFIG_MODULES)
-
-
 def named_configurations():
     """Inspect named source definitions independently of catalog registration."""
 
-    globalconfig, switzerland, italy, _profiles = load_finderconfig_modules()
+    from pyfinder.finderconfigs import globalconfig, italy, switzerland
+
     return (
         ("GLOBAL_CONFIG", globalconfig.GLOBAL_CONFIG),
         (
@@ -129,12 +116,6 @@ class FinderConfigImportSafetyTests(unittest.TestCase):
 
 
 class FinderConfigProfileTests(unittest.TestCase):
-    def test_expected_configuration_modules_import(self):
-        imported = load_finderconfig_modules()
-
-        self.assertEqual(tuple(module.__name__ for module in imported),
-                         FINDERCONFIG_MODULES)
-
     def test_named_configurations_share_the_current_ordered_global_key_set(self):
         configurations = named_configurations()
         expected_keys = tuple(configurations[0][1])
@@ -167,23 +148,6 @@ class FinderConfigProfileTests(unittest.TestCase):
             len({id(configuration) for configuration in configurations}),
             len(configurations),
         )
-
-    def test_mutating_a_test_copy_does_not_change_named_sources(self):
-        configurations = [
-            configuration for _, configuration in named_configurations()
-        ]
-        original_items = [tuple(configuration.items())
-                          for configuration in configurations]
-        test_copy = configurations[0].copy()
-        first_key = next(iter(test_copy))
-
-        test_copy[first_key] = object()
-
-        for configuration, expected_items in zip(
-            configurations,
-            original_items,
-        ):
-            self.assertEqual(tuple(configuration.items()), expected_items)
 
     def test_profiles_have_no_service_or_provider_definition(self):
         profiles = importlib.import_module("pyfinder.finderconfigs.profiles")

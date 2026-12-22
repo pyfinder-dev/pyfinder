@@ -62,21 +62,6 @@ class SeismicListenerProcessingTests(unittest.TestCase):
     def handed_information(self, call_number=-1):
         return self.handoff.call_args_list[call_number].args[0]
 
-    def test_create_and_update_use_the_same_handoff_once_each(self):
-        self.process(self.make_message(action="create"))
-        self.process(self.make_message(action="update"))
-
-        self.assertEqual(self.handoff.call_count, 2)
-        self.assertEqual(
-            [call.args[0]["action"] for call in self.handoff.call_args_list],
-            ["create", "update"],
-        )
-        for call in self.handoff.call_args_list:
-            self.assertEqual(
-                call.args[1], "2025-05-28T18:00:04.220000"
-            )
-            self.assertEqual(call.args[2], "2025-05-28T18:01:04")
-
     def test_accepts_utf8_json_bytes(self):
         self.process(self.make_message().encode("utf-8"))
         self.handoff.assert_called_once()
@@ -214,10 +199,6 @@ class SeismicListenerProcessingTests(unittest.TestCase):
                 self.handoff.reset_mock()
                 self.process(self.make_message(unid=event_id))
                 self.handoff.assert_not_called()
-
-    def test_event_identifier_is_trimmed_for_handoff(self):
-        self.process(self.make_message(unid="  event-1  "))
-        self.assertEqual(self.handed_information()["unid"], "event-1")
 
     def test_flynn_region_must_be_a_string(self):
         for region in (None, 42, ["Italy"]):

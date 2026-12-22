@@ -27,6 +27,15 @@ from tests.unit.test_shakemap_inputs import make_solution
 CALCULATION_ID = "event-1_t00005"
 
 
+class SchedulerTracker(EventTracker):
+    """Require named row identities during dispatch, polling and recovery."""
+
+    def get_event_meta(self, *, event_id, service, current_delay_time):
+        return super().get_event_meta(
+            event_id=event_id, service=service, current_delay_time=current_delay_time,
+        )
+
+
 class ImmediateExecutor:
     """Use real futures but let the test choose each scheduler cycle explicitly."""
 
@@ -81,7 +90,7 @@ class SchedulerShakeMapTests(unittest.TestCase):
         workflow = ShakeMapWorkflow(
             self.path, ShakeMapClient("http://fake:8000", transport=transport),
         )
-        tracker = EventTracker(self.path)
+        tracker = SchedulerTracker(self.path)
         scheduler = FollowUpScheduler(
             tracker=tracker,
             service_policies={"RRSM": RRSMQueryPolicy()},
@@ -111,8 +120,10 @@ class SchedulerShakeMapTests(unittest.TestCase):
             emsc_alert_json=json.dumps(alert),
         )
 
-    def meta(self, scheduler):
-        return scheduler.tracker.get_event_meta("event-1", "RRSM", 5)
+    def meta(self, scheduler, service="RRSM"):
+        return scheduler.tracker.get_event_meta(
+            event_id="event-1", service=service, current_delay_time=5,
+        )
 
     def response(self, status="SUCCESS", sequence=42):
         return 200, detail(row(sequence=sequence, status=status), event_id=CALCULATION_ID)
@@ -214,7 +225,7 @@ class SchedulerShakeMapTests(unittest.TestCase):
         self.assertFalse(rupture.exists())
         self.assertNotIn(b'filename="rupture.json"', transport.calls[-1][3])
         scheduler.run_once()
-        self.assertEqual(scheduler.tracker.get_event_meta("event-1", "OTHER", 5)["status"], "completed")
+        self.assertEqual(self.meta(scheduler, "OTHER")["status"], "completed")
         self.assertEqual(scheduler._finder_manager_class.calls, 2)
         self.assertEqual([call[0] for call in transport.calls], ["POST", "GET", "GET", "POST", "GET"])
 
@@ -236,7 +247,7 @@ class SchedulerShakeMapTests(unittest.TestCase):
         self.assertEqual(len(scheduler.shakemap_workflow.prepared_scheduled_submissions()), 2)
         self.assertEqual(len(transport.calls), 1)
         self.assertEqual(scheduler._finder_manager_class.calls, 2)
-        self.assertEqual(scheduler.tracker.get_event_meta("event-1", "OTHER", 5)["status"], "processing")
+        self.assertEqual(self.meta(scheduler, "OTHER")["status"], "processing")
 
     def test_queued_rejection_recovers_failed_local_retry_write_without_recounting(self):
         scheduler, transport = self.scheduler(
@@ -255,12 +266,12 @@ class SchedulerShakeMapTests(unittest.TestCase):
             side_effect=sqlite3.OperationalError("retry write unavailable"),
         ):
             scheduler.run_once()
-        row_before = scheduler.tracker.get_event_meta("event-1", "OTHER", 5)
+        row_before = self.meta(scheduler, "OTHER")
         self.assertEqual(row_before["status"], "processing")
         self.assertEqual(row_before["retry_count"], 1)
 
         scheduler.run_once()
-        row_after = scheduler.tracker.get_event_meta("event-1", "OTHER", 5)
+        row_after = self.meta(scheduler, "OTHER")
         self.assertEqual(row_after["status"], "failed")
         self.assertEqual(row_after["retry_count"], 1)
         self.assertEqual(scheduler.shakemap_workflow.pending_scheduled_attempts(), [])

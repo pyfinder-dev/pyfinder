@@ -2,11 +2,11 @@
 
 from datetime import datetime, timedelta, timezone
 import importlib
-import io
 import json
 import logging
 import logging.handlers
 import os
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -29,9 +29,8 @@ class EventTrackerMetadataTests(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temporary_directory.name) / "events.db"
-        self.log_stream = io.StringIO()
         self.logger = logging.Logger(self.id(), level=logging.DEBUG)
-        self.logger.addHandler(logging.StreamHandler(self.log_stream))
+        self.logger.addHandler(logging.NullHandler())
         self.tracker = eventtracker.EventTracker(
             str(self.db_path), logger=self.logger
         )
@@ -199,6 +198,14 @@ class EventTrackerMetadataTests(unittest.TestCase):
 
         self.assertEqual(register.call_count, 2)
 
+    def assert_registration_diagnostic(self, logs, event_id, error):
+        # Zero rows persisted and a failed zero-minute stage are separate facts.
+        expected = [error.successful_rows, *error.failed_delays]
+        messages = [record.getMessage() for record in logs.records]
+        matching = [text for text in messages if event_id in text and self.policy.service_name in text]
+        self.assertEqual(len(matching), 1)
+        self.assertCountEqual(map(int, re.findall(r"\b\d+\b", matching[0])), expected)
+
     def test_partial_registration_attempts_all_stages_and_is_not_reconstructed(self):
         event_id = "partial-event"
         failed_delay = 60
@@ -227,7 +234,7 @@ class EventTrackerMetadataTests(unittest.TestCase):
             "register_new_schedule",
             side_effect=register_with_failure,
         ):
-            with self.assertRaises(
+            with self.assertLogs(self.logger, "ERROR") as logs, self.assertRaises(
                 eventtracker.ScheduleRegistrationError
             ) as raised:
                 self.apply(event_id, action="create")
@@ -256,13 +263,7 @@ class EventTrackerMetadataTests(unittest.TestCase):
         self.assertNotIn(failed_delay, persisted_delays)
         self.assertIn(180, persisted_delays)
 
-        diagnostic = self.log_stream.getvalue()
-        self.assertIn("Schedule registration incomplete", diagnostic)
-        self.assertIn(event_id, diagnostic)
-        self.assertIn("RRSM", diagnostic)
-        self.assertIn("7 rows persisted", diagnostic)
-        self.assertIn("[60]", diagnostic)
-        self.assertNotIn("Registered event partial-event", diagnostic)
+        self.assert_registration_diagnostic(logs, event_id, error)
 
         schedule_before_refresh = {
             row["current_delay_time"]: (
@@ -327,7 +328,7 @@ class EventTrackerMetadataTests(unittest.TestCase):
             "register_new_schedule",
             side_effect=fail_every_insert,
         ):
-            with self.assertRaises(
+            with self.assertLogs(self.logger, "ERROR") as logs, self.assertRaises(
                 eventtracker.ScheduleRegistrationError
             ) as raised:
                 self.apply(event_id)
@@ -346,13 +347,7 @@ class EventTrackerMetadataTests(unittest.TestCase):
         self.assertIs(error.__cause__, error.failures[0][1])
         self.assertEqual(self.fetch_rows(event_id, "RRSM"), [])
 
-        diagnostic = self.log_stream.getvalue()
-        self.assertIn("Schedule registration incomplete", diagnostic)
-        self.assertIn(event_id, diagnostic)
-        self.assertIn("RRSM", diagnostic)
-        self.assertIn("0 rows persisted", diagnostic)
-        self.assertIn(str(self.policy.QUERY_SCHEDULE_MINUTES), diagnostic)
-        self.assertNotIn("Registered event total-failure-event", diagnostic)
+        self.assert_registration_diagnostic(logs, event_id, error)
 
     def test_repeated_delivery_does_not_duplicate_scheduled_rows(self):
         event_id = "repeated-event"
@@ -625,27 +620,6 @@ class EventTrackerMetadataTests(unittest.TestCase):
             )
 
         self.assertEqual(self.fetch_rows(), [])
-
-    def test_named_schedule_registration_persists_pending_initial_state(self):
-        self.tracker.register_new_schedule(
-            event_id="named-event",
-            service="RRSM",
-            origin_time="2026-08-06T10:00:00+00:00",
-            last_update_time="2026-08-06T10:01:00+00:00",
-            current_delay_time=0,
-            next_delay_time=5,
-            next_query_time="2026-08-06T10:00:00+00:00",
-            emsc_alert_json='{"action": "create"}',
-        )
-
-        rows = self.fetch_rows("named-event", "RRSM")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["status"], database.STATUS_PENDING)
-        self.assertEqual(rows[0]["current_delay_time"], 0)
-        self.assertIsNone(rows[0]["expiration_time"])
-        self.assertFalse(
-            hasattr(eventtracker.EventTracker.Field, "expiration_time")
-        )
 
     def test_due_discovery_keeps_expired_pending_catch_up_only(self):
         now = datetime(2026, 8, 6, 12, 0, 0, tzinfo=timezone.utc)
@@ -937,21 +911,37 @@ class EventTrackerMetadataTests(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, "update failure"):
                 self.apply("existing-event")
 
-    def test_mark_completed_uses_one_persistence_transition(self):
-        with mock.patch.object(
-            self.tracker._db,
-            "mark_event_completed",
-            autospec=True,
-            return_value=1,
-        ) as mark_completed:
-            result = self.tracker.mark_completed("event-1", "RRSM", 15)
+    def test_completion_changes_only_the_selected_processing_row_once(self):
+        target = ("event-1", "RRSM", 15)
+        # Each sibling differs in just one part of the scheduled item key.
+        for identity in (
+            target,
+            ("event-1", "RRSM", 5),
+            ("event-1", "OTHER", 15),
+            ("event-2", "RRSM", 15),
+        ):
+            self.seed_row(
+                *identity, database.STATUS_PROCESSING, "2026-08-06T12:00:00+00:00"
+            )
+        before = self.fetch_rows()
 
-        self.assertEqual(result, 1)
-        mark_completed.assert_called_once_with(
-            event_id="event-1",
-            service="RRSM",
-            current_delay_time=15,
-        )
+        self.assertEqual(self.tracker.mark_completed(*target), 1)
+        after = self.fetch_rows()
+        self.assertEqual(len(after), len(before))
+        for old, new in zip(before, after):
+            identity = (old["event_id"], old["service"], old["current_delay_time"])
+            if identity == target:
+                self.assertNotEqual(new["last_query_time"], old["last_query_time"])
+                expected = dict(
+                    old, status=database.STATUS_COMPLETED, last_query_time=new["last_query_time"]
+                )
+                self.assertEqual(new, expected)
+            else:
+                self.assertEqual(new, old)
+
+        self.assertEqual(self.tracker.mark_completed(*target), 0)
+        self.assertEqual(self.fetch_rows(), after)
+
     def test_lifecycle_boundaries_forward_named_values_and_results(self):
         transition_time = datetime(
             2026,

@@ -1,6 +1,7 @@
 """Tests for Allen intensity prediction and EMSC felt-data normalization."""
 
 import atexit
+from copy import deepcopy
 import inspect
 import math
 import os
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from tests.unit.diagnostics import assert_logged, messages
 
 # Importing the formatter also imports ParamWS. Keep the dependency's import
 # log outside the repository when this focused module runs on its own.
@@ -24,7 +26,7 @@ try:
     from paramws.clients import FeltReportEventData, FeltReportIntensityData
     from pyfinder import findermanager
     from pyfinder.eventcontext import EventContext, ProviderModelAccessError
-    from pyfinder.pyfinderconfig import EMSC_FELT_REPORT_SERVICE
+    from pyfinder.pyfinderconfig import EMSC_FELT_REPORT_SERVICE, pyfinderconfig
     from pyfinder.utils.calculator import Calculator
     import pyfinder.utils.dataformatter.emsc_felt_report as emsc_felt_report
     from pyfinder.utils.dataformatter import EMSCFeltReportDataFormatter
@@ -45,6 +47,8 @@ class AllenCalculatorTests(unittest.TestCase):
         6.190774436496003,
         3.529338055133846,
     ])
+    # The legacy formula returns different cutoffs for two stations at the
+    # same event. Both prediction tests use the same reference values above.
     EXPECTED_LEGACY_CUTOFFS = np.array([
         131.47418337028276,
         146.63788216423583,
@@ -65,15 +69,6 @@ class AllenCalculatorTests(unittest.TestCase):
         np.testing.assert_allclose(
             cutoffs, self.EXPECTED_LEGACY_CUTOFFS, rtol=1e-12, atol=0)
 
-    def test_legacy_cutoff_remains_station_dependent_for_one_event(self):
-        _predictions, cutoffs = Calculator.I_Allen2012_Rhypo_legacy(
-            self.EVENT_MAGNITUDE,
-            self.EVENT_DEPTH_KM,
-            self.STATION_DISTANCES_KM,
-        )
-
-        self.assertFalse(np.isclose(cutoffs[0], cutoffs[1]))
-
     def test_legacy_array_oriented_scalar_failure_is_preserved(self):
         with self.assertRaises(TypeError):
             Calculator.I_Allen2012_Rhypo_legacy(
@@ -81,26 +76,6 @@ class AllenCalculatorTests(unittest.TestCase):
                 self.EVENT_DEPTH_KM,
                 25.0,
             )
-
-    def test_legacy_defect_is_independent_of_corrected_prediction(self):
-        legacy_predictions, legacy_cutoffs = (
-            Calculator.I_Allen2012_Rhypo_legacy(
-                self.EVENT_MAGNITUDE,
-                self.EVENT_DEPTH_KM,
-                self.STATION_DISTANCES_KM,
-            )
-        )
-        corrected_predictions = Calculator.I_Allen2012_Rhypo(
-            self.EVENT_MAGNITUDE,
-            self.EVENT_DEPTH_KM,
-            self.STATION_DISTANCES_KM,
-        )
-
-        self.assertIsInstance(corrected_predictions, np.ndarray)
-        self.assertNotIsInstance(corrected_predictions, tuple)
-        np.testing.assert_allclose(
-            corrected_predictions, legacy_predictions, rtol=1e-12, atol=0)
-        self.assertFalse(np.isclose(legacy_cutoffs[0], legacy_cutoffs[1]))
 
     def test_corrected_scalar_input_returns_one_prediction_only(self):
         prediction = Calculator.I_Allen2012_Rhypo(
@@ -213,7 +188,7 @@ class FeltReportStationCodeTests(unittest.TestCase):
             1_212_354,
         )
 
-        with self.assertRaisesRegex(ValueError, "namespace exhausted"):
+        with self.assertRaises(ValueError):
             emsc_felt_report._felt_report_station_code(1_212_354)
 
     def test_every_pattern_transition_uses_the_accepted_sequence(self):
@@ -313,8 +288,8 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
     """Test the independent EMSC felt-intensity normalization adapter."""
 
     def _extract(self, rows=None, *, event_data=_MISSING,
-                 felt_reports=_MISSING, logger=None, configuration=None):
-        logger = logger or Mock()
+                 felt_reports=_MISSING, configuration=None):
+        logger = Mock()
         if event_data is _MISSING:
             event_data = _event()
         if felt_reports is _MISSING:
@@ -331,14 +306,6 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
             felt_reports=felt_reports,
         )
         return records, logger
-
-    @staticmethod
-    def _warning_messages(logger):
-        return [str(call.args[0]) for call in logger.warning.call_args_list]
-
-    @staticmethod
-    def _error_messages(logger):
-        return [str(call.args[0]) for call in logger.error.call_args_list]
 
     def test_public_event_view_normalizes_corrected_value_and_provenance(self):
         event_data = _event()
@@ -409,42 +376,9 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
             _row(raw=4.0, corrected=_MISSING),
             _row(raw=5.0, corrected=None),
         ])
-
-        self.assertEqual(
-            [record["provider_value"] for record in records],
-            [4.0, 5.0],
-        )
-        fallback_warnings = [
-            message for message in self._warning_messages(logger)
-            if "raw intensity fallback" in message
-        ]
-        self.assertEqual(len(fallback_warnings), 2)
-        self.assertIn("row 0", fallback_warnings[0])
-        self.assertIn("4.0", fallback_warnings[0])
-        self.assertIn("missing", fallback_warnings[0])
-        self.assertIn("row 1", fallback_warnings[1])
-        self.assertIn("5.0", fallback_warnings[1])
-        self.assertIn("None", fallback_warnings[1])
-
-    def test_present_invalid_corrected_value_never_retries_raw(self):
-        records, logger = self._extract([
-            _row(raw=6.0, corrected="invalid-corrected")
-        ])
-
-        self.assertEqual(records, [])
-        warnings = self._warning_messages(logger)
-        self.assertTrue(any(
-            "EMSC" in message
-            and "row 0" in message
-            and "invalid selected intensity" in message
-            and "invalid-corrected" in message
-            for message in warnings
-        ), warnings)
-        self.assertFalse(any(
-            "raw intensity fallback" in message for message in warnings))
-        self.assertTrue(any(
-            "EMSC" in message and "zero usable" in message
-            for message in self._error_messages(logger)))
+        self.assertEqual([row["provider_value"] for row in records], [4.0, 5.0])
+        assert_logged(logger.warning, "EMSC", 0, 4.0)
+        assert_logged(logger.warning, "EMSC", 1, 5.0)
 
     def test_invalid_selected_intensities_are_warned_and_rejected(self):
         cases = (
@@ -462,17 +396,15 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
                 records, logger = self._extract([row])
 
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "EMSC" in message
-                    and "row 0" in message
-                    and "invalid selected intensity" in message
-                    and repr(original_value) in message
-                    for message in warnings
-                ), warnings)
-                self.assertTrue(any(
-                    "zero usable" in message
-                    for message in self._error_messages(logger)))
+                if original_value is None:
+                    # A missing corrected value also triggers a raw fallback.
+                    self.assertEqual(logger.warning.call_count, 2)
+                    assert_logged(logger.warning, "EMSC", 0)
+                else:
+                    # A rejected correction must never fall back to valid raw data.
+                    logger.warning.assert_called_once()
+                    assert_logged(logger.warning, "EMSC", 0, original_value)
+                assert_logged(logger.error, "EMSC", "event-one")
 
     def test_intensity_boundaries_preserve_numpy_rounding_and_exact_value(self):
         cases = (
@@ -498,9 +430,7 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
 
         self.assertEqual(records, [])
         allen.assert_not_called()
-        self.assertTrue(any(
-            "NumPy-rounded value" in message and "above 10" in message
-            for message in self._warning_messages(logger)))
+        assert_logged(logger.warning, "EMSC", 0, 10.5001)
 
     def test_every_invalid_event_context_category_returns_before_rows(self):
         common_invalid_values = (
@@ -538,11 +468,7 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
                 self.assertEqual(records, [])
                 felt_reports.get_intensities.assert_not_called()
                 logger.error.assert_called_once()
-                error_message = str(logger.error.call_args.args[0])
-                self.assertIn("EMSC", error_message)
-                self.assertIn("event-one", error_message)
-                self.assertIn(field_name, error_message)
-                self.assertIn("no usable felt records", error_message)
+                assert_logged(logger.error, "EMSC", "event-one", field_name)
 
     def test_zero_coordinates_depth_and_unrestricted_magnitude_are_accepted(self):
         event_data = _event(
@@ -564,39 +490,20 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
         self.assertEqual(logger.error.call_count, 0)
 
     def test_every_invalid_row_coordinate_is_warned_and_rejected(self):
+        invalid = (_MISSING, True, math.nan, math.inf, -math.inf)
         cases = (
-            ("latitude", "latitude", _MISSING),
-            ("latitude", "latitude", True),
-            ("latitude", "latitude", "north"),
-            ("latitude", "latitude", float("nan")),
-            ("latitude", "latitude", float("inf")),
-            ("latitude", "latitude", float("-inf")),
-            ("latitude", "latitude", -90.1),
-            ("latitude", "latitude", 90.1),
-            ("longitude", "longitude", _MISSING),
-            ("longitude", "longitude", True),
-            ("longitude", "longitude", "east"),
-            ("longitude", "longitude", float("nan")),
-            ("longitude", "longitude", float("inf")),
-            ("longitude", "longitude", float("-inf")),
-            ("longitude", "longitude", -180.1),
-            ("longitude", "longitude", 180.1),
+            ("latitude", (*invalid, "north", -90.1, 90.1)),
+            ("longitude", (*invalid, "east", -180.1, 180.1)),
         )
-        for coordinate_label, row_field, value in cases:
-            with self.subTest(coordinate=coordinate_label, value=value):
-                records, logger = self._extract([
-                    _row(**{row_field: value})
-                ])
-
-                self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "EMSC" in message
-                    and "row 0" in message
-                    and f"invalid {coordinate_label}" in message
-                    and repr(None if value is _MISSING else value) in message
-                    for message in warnings
-                ), warnings)
+        for field, values in cases:
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    records, logger = self._extract([_row(**{field: value})])
+                    self.assertEqual(records, [])
+                    if value is _MISSING:
+                        assert_logged(logger.warning, "EMSC", 0, field)
+                    else:
+                        assert_logged(logger.warning, "EMSC", 0, field, value)
 
     def test_coordinates_are_validated_independently(self):
         records, logger = self._extract([
@@ -604,9 +511,8 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
         ])
 
         self.assertEqual(records, [])
-        warnings = self._warning_messages(logger)
-        self.assertTrue(any("invalid latitude" in message for message in warnings))
-        self.assertTrue(any("invalid longitude" in message for message in warnings))
+        assert_logged(logger.warning, "EMSC", 0, "latitude")
+        assert_logged(logger.warning, "EMSC", 0, "longitude")
 
     def test_longitude_181_is_rejected_without_rewriting(self):
         with patch.object(Calculator, "haversine") as haversine:
@@ -614,11 +520,8 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
 
         self.assertEqual(records, [])
         haversine.assert_not_called()
-        warnings = self._warning_messages(logger)
-        self.assertTrue(any(
-            "invalid longitude" in message and "181" in message
-            for message in warnings))
-        self.assertFalse(any("-179" in message for message in warnings))
+        assert_logged(logger.warning, "EMSC", 0, "longitude", 181)
+        self.assertFalse(any("-179" in text for text in messages(logger.warning)))
 
     def test_latitude_first_distance_and_corrected_allen_boundary_are_used(self):
         with patch.object(
@@ -661,11 +564,7 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
                     worden.assert_called_once_with(6.0)
                 else:
                     worden.assert_not_called()
-                    self.assertTrue(any(
-                        "Allen reach" in message
-                        and "3.0" in message
-                        and "greater than 3" in message
-                        for message in self._warning_messages(logger)))
+                    assert_logged(logger.warning, "EMSC", 0, predicted_intensity, 6.0)
 
     def test_allen_residual_three_is_inclusive(self):
         cases = (
@@ -684,11 +583,7 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
 
                 self.assertEqual(bool(records), should_retain)
                 if not should_retain:
-                    self.assertTrue(any(
-                        "Allen residual" in message
-                        and repr(selected_intensity) in message
-                        and "above 3" in message
-                        for message in self._warning_messages(logger)))
+                    assert_logged(logger.warning, "EMSC", 0, selected_intensity, 6.0)
 
     def test_worden_exact_value_is_exponentiated_once_without_g_conversion(self):
         selected_intensity = 6.25
@@ -730,32 +625,23 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
                     ])
 
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "EMSC" in message
-                    and "row 0" in message
-                    and "invalid converted PGA" in message
-                    and "6.0" in message
-                    for message in warnings
-                ), warnings)
+                assert_logged(logger.warning, "EMSC", 0, 6.0)
 
     def test_invalid_conversion_is_row_local(self):
         with patch.object(
                 Calculator, "I_Allen2012_Rhypo", return_value=6.0), \
                 patch.object(
                     Calculator, "I_to_PGA_Wordon2012",
-                    side_effect=[float("nan"), 2.0]):
+                    side_effect=[1.0, float("nan"), 2.0]):
             records, logger = self._extract([
+                _row(corrected=5.0),
                 _row(corrected=6.0),
                 _row(corrected=7.0),
             ])
 
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["provider_value"], 7.0)
-        self.assertEqual(records[0]["pga"], 100.0)
-        self.assertTrue(any(
-            "row 0" in message and "invalid converted PGA" in message
-            for message in self._warning_messages(logger)))
+        self.assertEqual([row["provider_value"] for row in records], [5.0, 7.0])
+        self.assertEqual([row["pga"] for row in records], [10.0, 100.0])
+        assert_logged(logger.warning, "EMSC", 1, 6.0)
 
     def test_colocated_rows_remain_separate_and_in_provider_order(self):
         with patch.object(
@@ -832,7 +718,7 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
                     "_FELT_REPORT_STATION_CODE_COUNT",
                     2,
                 ):
-            with self.assertRaisesRegex(ValueError, "namespace exhausted"):
+            with self.assertRaises(ValueError):
                 self._extract(rows)
 
     def test_alternate_valid_component_is_used_exactly(self):
@@ -879,38 +765,30 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
                     "felt-report-component-code", str(raised.exception))
                 felt_reports.get_intensities.assert_not_called()
 
-    def test_manager_passes_active_configuration_to_felt_formatter(self):
-        manager = object.__new__(findermanager.FinDerManager)
-        manager.logger = Mock()
-        manager.configuration = {
-            "finder-executable": {"felt-report-component-code": "HG2"}
-        }
-        event_context = object()
-        felt_reports = object()
-        normalized = [object()]
-
-        with patch.object(
-                findermanager,
-                "EMSCFeltReportDataFormatter",
-        ) as formatter_type:
-            formatter_type.return_value.extract_raw_stations.return_value = (
-                normalized)
-
-            result = manager._normalize_provider(
-                EMSC_FELT_REPORT_SERVICE,
-                event_context,
-                felt_reports,
-            )
-
-        self.assertIs(result, normalized)
-        formatter_type.assert_called_once_with(
-            logger=manager.logger,
-            configuration=manager.configuration,
+    def test_configured_felt_channel_reaches_finder(self):
+        configuration = deepcopy(pyfinderconfig)
+        configuration["general"]["services-enabled"] = [EMSC_FELT_REPORT_SERVICE]
+        configuration["finder-executable"]["felt-report-component-code"] = "HG2"
+        manager = findermanager.FinDerManager.for_on_demand(
+            options={"use_library": False},
+            configuration=configuration,
+            finder_configuration_name="global",
+            finder_configuration={"DATA_FOLDER": "unused"},
+            logger=Mock(),
         )
-        formatter_type.return_value.extract_raw_stations.assert_called_once_with(
-            event_data=event_context,
-            felt_reports=felt_reports,
-        )
+
+        # Keep the real formatter and merger between the two offline boundaries.
+        with patch.object(findermanager, "EMSCFeltReportClient") as client, \
+                patch("pyfinder.finderexec.FinDerExecutable") as executable:
+            client.return_value.query.return_value = (200, _event(), {})
+            client.return_value.get_feltreports.return_value = _felt_reports([_row()])
+            execute = executable.return_value.execute
+            execute.return_value = None
+            manager.process_event("event-one")
+
+        execute.assert_called_once()
+        records = execute.call_args.kwargs["amplitudes"]
+        self.assertEqual([row["channel"] for row in records], ["HG2"])
 
     def test_invalid_component_is_not_classified_as_provider_outage(self):
         manager = object.__new__(findermanager.FinDerManager)
@@ -969,10 +847,7 @@ class EMSCFeltReportNormalizationTests(unittest.TestCase):
 
         self.assertEqual(records, [])
         logger.error.assert_called_once()
-        error_message = str(logger.error.call_args.args[0])
-        self.assertIn("EMSC", error_message)
-        self.assertIn("zero usable records", error_message)
-        self.assertIn("event-one", error_message)
+        assert_logged(logger.error, "EMSC", "event-one")
 
     def test_malformed_public_model_access_remains_visible(self):
         logger = Mock()

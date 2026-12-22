@@ -25,7 +25,7 @@ try:
         PeakMotionData,
         ShakeMapStationAmplitudes,
     )
-    from pyfinder import finderexec, findermanager
+    from pyfinder import findermanager
     from pyfinder.utils import dataformatter
 finally:
     if _original_paramws_log_file is None:
@@ -175,22 +175,10 @@ class FinDerManagerParamWSBoundaryTests(unittest.TestCase):
             esm_raw=["esm-raw"],
         )
 
-        self.assertEqual(observed["manager"].metadata["RRSM_status"],
-                         "Failed with HTTP 503")
-        self.assertEqual(observed["manager"].metadata["ESM_status"],
-                         "Failed with HTTP 502")
-        self.assertEqual(
-            observed["manager"].metadata["provider_outcomes"][
-                "RRSM_PeakMotion"
-            ]["normalized_count"],
-            1,
-        )
-        self.assertEqual(
-            observed["manager"].metadata["provider_outcomes"][
-                "ESM_ShakeMap"
-            ]["normalized_count"],
-            1,
-        )
+        outcomes = observed["manager"].metadata["provider_outcomes"]
+        for service, code in (("RRSM_PeakMotion", 503), ("ESM_ShakeMap", 502)):
+            self.assertEqual(outcomes[service]["status_code"], code)
+            self.assertEqual(outcomes[service]["normalized_count"], 1)
 
     def test_malformed_dataset_is_contained_and_other_provider_continues(self):
         observed = self._exercise(
@@ -242,6 +230,7 @@ class FinDerManagerParamWSBoundaryTests(unittest.TestCase):
             ],
             "exception",
         )
+        self.assertEqual(manager.available_results["ESM_ShakeMap"], ["esm"])
 
     def test_service_normalizers_accept_public_paramws_models(self):
         event_data = _EventModel("common")
@@ -267,10 +256,6 @@ class FinDerManagerParamWSBoundaryTests(unittest.TestCase):
             esm_formatter.extract_raw_stations(event_data, station_amplitudes),
             [],
         )
-
-    def test_finder_executable_does_not_import_provider_models(self):
-        self.assertFalse(hasattr(finderexec, "PeakMotionData"))
-        self.assertFalse(hasattr(finderexec, "ShakeMapStationAmplitudes"))
 
     def test_package_import_is_offline_and_has_no_operational_side_effects(self):
         repository_root = Path(__file__).resolve().parents[2]

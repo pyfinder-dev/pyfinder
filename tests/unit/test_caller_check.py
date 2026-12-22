@@ -71,7 +71,10 @@ class CallerCheckTests(unittest.TestCase):
         result = check_configuration(self.configuration, environment={})
         self.assertEqual(result["status"], "blocked")
         self.assertFalse(result["settings"]["enabled"])
-        self.assertIn("disabled", result["checks"][0]["reason"])
+        check = result["checks"][0]
+        self.assertEqual(check["name"], "caller_settings")
+        self.assertEqual(check["status"], "blocked")
+        self.assertTrue(check["reason"].strip())
 
     def test_obsolete_settings_are_nonblocking_warning_metadata(self):
         configured = deepcopy(self.configuration)
@@ -163,5 +166,7 @@ class ImageVerifierArgumentTests(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, result.stderr)
                     self.assertFalse(command_log.exists())
                     if expected == 0:
-                        self.assertIn("not a read-only check", result.stdout)
+                        self.assertIn("pyfinder-docker", result.stdout)
                         self.assertIn("make check", result.stdout)
+                    else:
+                        self.assertIn("--help", result.stderr)

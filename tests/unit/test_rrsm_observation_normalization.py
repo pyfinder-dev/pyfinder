@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from tests.unit.diagnostics import assert_logged, messages
 
 # ParamWS configures its package logger during import. Keep that dependency
 # side effect outside the repository when this focused module runs alone.
@@ -95,9 +96,8 @@ def _peak_motion(stations):
 
 class RRSMObservationNormalizationTests(unittest.TestCase):
 
-    def _extract(self, stations, *, selection="maximum-all",
-                 live_mode=False, logger=None):
-        logger = logger or Mock()
+    def _extract(self, stations, *, selection="maximum-all", live_mode=False):
+        logger = Mock()
         configuration = {
             "general": {"component-selection": selection},
             "finder-executable": {"finder-live-mode": live_mode},
@@ -112,10 +112,6 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
             amplitudes=peak_motion,
         )
         return records, logger
-
-    @staticmethod
-    def _warning_messages(logger):
-        return [str(call.args[0]) for call in logger.warning.call_args_list]
 
     def test_linear_normalization_and_provenance_are_live_mode_independent(self):
         station = _station(
@@ -215,22 +211,16 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
         self.assertEqual(records[0]["provider_value"], 8.0)
 
     def test_unsupported_selection_logs_critical_and_uses_maximum_all(self):
-        logger = Mock()
-        records, _logger = self._extract([
+        records, logger = self._extract([
             _station([
                 _channel("HHE", 2.0),
                 _channel("HHZ", 9.0),
             ])
-        ], selection="largest-mystery", logger=logger)
+        ], selection="largest-mystery")
 
         self.assertEqual(records[0]["channel"], "HHZ")
         logger.critical.assert_called_once()
-        message = logger.critical.call_args.args[0]
-        self.assertIn("RRSM", message)
-        self.assertIn("unsupported", message)
-        self.assertIn("maximum-all", message)
-        self.assertEqual(
-            logger.critical.call_args.args[1], "largest-mystery")
+        assert_logged(logger.critical, "RRSM", "largest-mystery", "maximum-all")
 
     def test_equal_maxima_keep_first_provider_channel(self):
         records, _logger = self._extract([
@@ -263,16 +253,10 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
 
     def test_values_immediately_outside_pga_limits_are_rejected(self):
         cases = (
-            (
-                math.nextafter(RRSM_PEAKMOTION_PGA_MIN, -math.inf),
-                "below minimum",
-            ),
-            (
-                math.nextafter(RRSM_PEAKMOTION_PGA_MAX, math.inf),
-                "above maximum",
-            ),
+            math.nextafter(RRSM_PEAKMOTION_PGA_MIN, -math.inf),
+            math.nextafter(RRSM_PEAKMOTION_PGA_MAX, math.inf),
         )
-        for provider_pga, expected_reason in cases:
+        for provider_pga in cases:
             with self.subTest(provider_pga=provider_pga):
                 records, logger = self._extract([
                     _station(
@@ -282,30 +266,15 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
                 ])
 
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "RRSM" in message
-                    and "NW.LIMIT" in message
-                    and "HHE" in message
-                    and repr(provider_pga) in message
-                    and expected_reason in message
-                    for message in warnings
-                ), warnings)
+                assert_logged(logger.warning, "RRSM", "NW.LIMIT", "HHE", provider_pga)
 
     def test_each_invalid_provider_pga_is_warned_and_rejected(self):
+        # The negative sample would pass the limits if converted with abs().
         cases = (
-            (_MISSING, None, "missing PGA"),
-            (None, None, "missing PGA"),
-            ("not-a-number", "not-a-number", "nonnumeric PGA"),
-            ("0.5", "0.5", "nonnumeric PGA"),
-            (True, True, "nonnumeric PGA"),
-            (float("nan"), float("nan"), "nonfinite PGA"),
-            (float("inf"), float("inf"), "nonfinite PGA"),
-            (float("-inf"), float("-inf"), "nonfinite PGA"),
-            (0, 0, "zero PGA"),
-            (-0.5, -0.5, "negative PGA"),
+            _MISSING, None, "not-a-number", "0.5", True,
+            math.nan, math.inf, -math.inf, 0, -0.5,
         )
-        for provider_pga, diagnostic_value, expected_reason in cases:
+        for provider_pga in cases:
             with self.subTest(provider_pga=provider_pga):
                 records, logger = self._extract([
                     _station(
@@ -315,36 +284,15 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
                 ])
 
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "RRSM" in message
-                    and "NW.BAD" in message
-                    and "HHE" in message
-                    and repr(diagnostic_value) in message
-                    and expected_reason in message
-                    for message in warnings
-                ), warnings)
-
-    def test_negative_provider_pga_is_never_made_positive(self):
-        records, logger = self._extract([
-            _station([_channel("HHE", -3.5)], station="NEGATIVE")
-        ])
-
-        self.assertEqual(records, [])
-        warnings = self._warning_messages(logger)
-        self.assertTrue(any(
-            "RRSM" in message
-            and "NW.NEGATIVE" in message
-            and "HHE" in message
-            and "-3.5" in message
-            and "negative PGA" in message
-            for message in warnings
-        ), warnings)
+                context = ("RRSM", "NW.BAD", "HHE")
+                if provider_pga is not _MISSING and provider_pga is not None:
+                    context += (provider_pga,)
+                assert_logged(logger.warning, *context)
 
     def test_invalid_component_does_not_discard_valid_sibling(self):
         records, logger = self._extract([
             _station([
-                _channel("HHE", "invalid"),
+                _channel("HHE", "bad-sample"),
                 _channel("HHN", 1.5),
             ], station="SIBLING")
         ])
@@ -352,13 +300,7 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["channel"], "HHN")
         self.assertEqual(records[0]["provider_value"], 1.5)
-        self.assertTrue(any(
-            "RRSM" in message
-            and "NW.SIBLING" in message
-            and "HHE" in message
-            and "nonnumeric" in message
-            for message in self._warning_messages(logger)
-        ))
+        assert_logged(logger.warning, "RRSM", "NW.SIBLING", "HHE", "bad-sample")
 
     def test_later_valid_station_survives_earlier_invalid_station(self):
         records, logger = self._extract([
@@ -375,85 +317,50 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
 
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["station"], "LATER")
-        self.assertTrue(any(
-            "RRSM" in message and "NW.EARLY" in message
-            for message in self._warning_messages(logger)
-        ))
+        assert_logged(logger.warning, "RRSM", "NW.EARLY", "HHE")
 
     def test_station_without_eligible_valid_channel_is_warned(self):
+        # The bad eligible channel requires its own warning as well.
         cases = (
-            ([], "maximum-all", "channel collection is empty"),
-            (
-                [_channel("HHE", 0)],
-                "maximum-all",
-                "all eligible channels are invalid",
-            ),
-            (
-                [_channel("HHZ", 4.0)],
-                "maximum-horizontal",
-                "no channel is eligible under maximum-horizontal",
-            ),
+            ([], "maximum-all", 1),
+            ([_channel("HHE", 0)], "maximum-all", 2),
+            ([_channel("HHZ", 4.0)], "maximum-horizontal", 1),
         )
-        for channels, selection, expected_reason in cases:
-            with self.subTest(selection=selection, reason=expected_reason):
+        warnings = set()
+        for channels, selection, count in cases:
+            with self.subTest(selection=selection, channels=channels):
                 records, logger = self._extract(
                     [_station(channels, station="EMPTY")],
                     selection=selection,
                 )
 
                 self.assertEqual(records, [])
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "RRSM station NW.EMPTY" in message
-                    and "no eligible valid component remains" in message
-                    and expected_reason in message
-                    for message in warnings
-                ), warnings)
+                diagnostics = messages(logger.warning)
+                self.assertEqual(len(diagnostics), count)
+                for text in diagnostics:
+                    self.assertIn("RRSM", text)
+                    self.assertIn("NW.EMPTY", text)
+                # Distinct omission reasons should remain distinguishable.
+                self.assertTrue(warnings.isdisjoint(diagnostics))
+                warnings.update(diagnostics)
 
     def test_invalid_coordinates_reject_only_the_affected_station(self):
+        invalid = (_MISSING, None, math.nan, math.inf, -math.inf)
         cases = (
-            (_MISSING, 12.0, "missing latitude"),
-            (None, 12.0, "missing latitude"),
-            ("north", 12.0, "nonnumeric latitude"),
-            (float("nan"), 12.0, "nonfinite latitude"),
-            (float("inf"), 12.0, "nonfinite latitude"),
-            (float("-inf"), 12.0, "nonfinite latitude"),
-            (90.1, 12.0, "latitude"),
-            (-90.1, 12.0, "latitude"),
-            (45.0, _MISSING, "missing longitude"),
-            (45.0, None, "missing longitude"),
-            (45.0, "east", "nonnumeric longitude"),
-            (45.0, float("nan"), "nonfinite longitude"),
-            (45.0, float("inf"), "nonfinite longitude"),
-            (45.0, float("-inf"), "nonfinite longitude"),
-            (45.0, 180.1, "longitude"),
-            (45.0, -180.1, "longitude"),
+            ("latitude", (*invalid, "north", 90.1, -90.1)),
+            ("longitude", (*invalid, "east", 180.1, -180.1)),
         )
-        for latitude, longitude, expected_reason in cases:
-            with self.subTest(latitude=latitude, longitude=longitude):
-                records, logger = self._extract([
-                    _station(
-                        [_channel("HHE", 2.0)],
-                        station="COORD",
-                        latitude=latitude,
-                        longitude=longitude,
-                    ),
-                    _station(
-                        [_channel("HHN", 1.0)],
-                        station="LATER",
-                        latitude=46.0,
-                        longitude=13.0,
-                    ),
-                ])
-
-                self.assertEqual(len(records), 1)
-                self.assertEqual(records[0]["station"], "LATER")
-                warnings = self._warning_messages(logger)
-                self.assertTrue(any(
-                    "RRSM station NW.COORD" in message
-                    and expected_reason in message
-                    for message in warnings
-                ), warnings)
+        for field, values in cases:
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    records, logger = self._extract([
+                        _station([_channel("HHE", 2.0)], station="COORD",
+                                 **{field: value}),
+                        _station([_channel("HHN", 1.0)], station="LATER",
+                                 latitude=46.0, longitude=13.0),
+                    ])
+                    self.assertEqual([row["station"] for row in records], ["LATER"])
+                    assert_logged(logger.warning, "RRSM", "NW.COORD", field)
 
     def test_coordinate_boundaries_and_numeric_strings_are_accepted(self):
         records, _logger = self._extract([
@@ -505,38 +412,26 @@ class RRSMObservationNormalizationTests(unittest.TestCase):
         ])
 
         self.assertEqual(records, [])
-        warnings = self._warning_messages(logger)
-        self.assertTrue(any(
-            "RRSM station NW.NO_REWRITE" in message
-            and "longitude 270.0" in message
-            and "outside [-180, 180]" in message
-            for message in warnings
-        ), warnings)
+        assert_logged(logger.warning, "RRSM", "NW.NO_REWRITE", "longitude", 270.0)
 
-    def test_rrsm_coordinate_validation_is_independent_from_esm_helpers(self):
-        with patch.object(
-                ESMShakeMapDataFormatter,
-                "_coordinate",
-                side_effect=AssertionError("ESM coordinate helper was reused")):
+    def test_rrsm_normalizes_stations_when_esm_is_unavailable(self):
+        # The adapters must validate their coordinates independently. Block
+        # the ESM adapter without requiring any particular helper to exist.
+        unavailable = Mock(side_effect=AssertionError("Unexpected ESM dependency"))
+        methods = {
+            name: unavailable
+            for name, method in vars(ESMShakeMapDataFormatter).items()
+            if callable(method)
+        }
+        with patch.multiple(ESMShakeMapDataFormatter, **methods):
             records, logger = self._extract([
-                _station(
-                    [_channel("HHE", 1.0)],
-                    station="INVALID",
-                    latitude=91,
-                ),
-                _station(
-                    [_channel("HHN", 2.0)],
-                    station="VALID",
-                    latitude=46,
-                ),
+                _station([_channel("HHE", 1.0)], station="INVALID", latitude=91),
+                _station([_channel("HHN", 2.0)], station="VALID", latitude=46),
             ])
 
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["station"], "VALID")
-        self.assertTrue(any(
-            "RRSM station NW.INVALID" in message and "latitude" in message
-            for message in self._warning_messages(logger)
-        ))
+        unavailable.assert_not_called()
+        self.assertEqual([record["station"] for record in records], ["VALID"])
+        assert_logged(logger.warning, "RRSM", "NW.INVALID", "latitude")
 
     def test_provider_codes_are_safely_converted_without_rejection(self):
         cases = (

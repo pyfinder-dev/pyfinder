@@ -89,10 +89,11 @@ class ShakeMapInputTests(unittest.TestCase):
             self.assertGreater(float(amplitude.get("value")), 0)
             self.assertIsNone(station.get("name"))
 
-    def test_no_artificial_channel_is_added_when_absent(self):
-        solution = make_solution()
+        # The exporter must also preserve the real and felt observations on
+        # their own when FinDer did not supply an artificial point.
         solution.channels.pop(0)
-        stations = ElementTree.fromstring(self.export(solution)["event_dat.xml"]).findall("s:station", NS)
+        xml = self.export(solution)["event_dat.xml"]
+        stations = ElementTree.fromstring(xml).findall("s:station", NS)
         self.assertEqual([station.get("code") for station in stations], ["REAL", "PSEUDO"])
 
     def test_rupture_order_depth_and_closure_in_generated_copy_only(self):

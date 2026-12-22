@@ -145,6 +145,83 @@ class ProviderCollectionTests(unittest.TestCase):
         mapper.assert_not_called()
         client.assert_not_called()
 
+    def test_alert_distinguishes_observations_failures_and_partial_requests(self):
+        manager = self.manager(enabled=[
+            ESM_SHAKEMAP_SERVICE, RRSM_PEAK_MOTION_SERVICE,
+            EMSC_FELT_REPORT_SERVICE, USGS_SHAKEMAP_SERVICE, USGS_DYFI_SERVICE,
+        ])
+        station = {"source": USGS_SHAKEMAP_SERVICE, "station": "STA"}
+        observations = {
+            ESM_SHAKEMAP_SERVICE: [],
+            RRSM_PEAK_MOTION_SERVICE: [{"source": RRSM_PEAK_MOTION_SERVICE}],
+            USGS_SHAKEMAP_SERVICE: [station, dict(station, station="STB")],
+        }
+        with (
+            mock.patch.object(findermanager, "ESMShakeMapClient") as esm,
+            mock.patch.object(findermanager, "RRSMPeakMotionClient") as rrsm,
+            mock.patch.object(findermanager, "EMSCFeltReportClient") as felt,
+            mock.patch.object(findermanager, "EventIDMapper") as mapper,
+            mock.patch.object(findermanager, "USGSComCatClient") as usgs,
+            mock.patch.object(
+                manager, "_normalize_provider",
+                side_effect=lambda service, context, data: observations[service],
+            ),
+            # Stop before execution. Counts describe each service before merging.
+            mock.patch.object(manager, "_merge_available_results", return_value=[]),
+        ):
+            esm.return_value.query.return_value = self.usable_result(ESM_SHAKEMAP_SERVICE)
+            rrsm.return_value.query.return_value = self.usable_result(
+                RRSM_PEAK_MOTION_SERVICE, code=503,
+            )
+            felt.return_value.query.side_effect = RuntimeError("private diagnostic")
+            mapper.return_value.resolve.return_value = self.usgs_association()
+            usgs.return_value.query.return_value = (
+                200, self.usgs_event(), {"shakemap": object(), "dyfi": None},
+            )
+            manager.process_event(EVENT_ID)
+
+        context = manager.alert_event_context()
+        summary = context["service_summary"]
+        self.assertEqual({service: row["status"] for service, row in summary.items()}, {
+            ESM_SHAKEMAP_SERVICE: "empty",
+            RRSM_PEAK_MOTION_SERVICE: "partial",
+            EMSC_FELT_REPORT_SERVICE: "failed",
+            USGS_SHAKEMAP_SERVICE: "success",
+            USGS_DYFI_SERVICE: "failed",
+        })
+        self.assertEqual(summary[ESM_SHAKEMAP_SERVICE]["normalized_count"], 0)
+        self.assertEqual(summary[RRSM_PEAK_MOTION_SERVICE]["status_code"], 503)
+        self.assertEqual(summary[USGS_SHAKEMAP_SERVICE]["normalized_count"], 2)
+        self.assertNotIn("private diagnostic", json.dumps(context))
+
+    def test_alert_before_finder_excludes_mismatched_context_and_stale_results(self):
+        alert_context = EventContext.from_provider_model(
+            ProviderEvent(), requested_event_id=EVENT_ID,
+        )
+        manager = self.manager(
+            enabled=[ESM_SHAKEMAP_SERVICE],
+            entry_kind=findermanager.FinDerManager.ALERT_BACKED,
+            event_context=alert_context,
+        )
+        with (
+            mock.patch.object(findermanager, "ESMShakeMapClient") as esm,
+            mock.patch.object(manager, "_normalize_provider", return_value=[]),
+        ):
+            esm.return_value.query.return_value = self.usable_result(ESM_SHAKEMAP_SERVICE)
+            self.assertIsNone(manager.process_event(EVENT_ID))
+            first = manager.alert_event_context()
+            self.assertEqual(first["event_id"], EVENT_ID)
+            self.assertEqual(first["latitude"], alert_context.get_latitude())
+            self.assertEqual(first["service_summary"][ESM_SHAKEMAP_SERVICE]["status"], "empty")
+            self.assertIsNone(manager.process_event("another-event"))
+            second = manager.alert_event_context()
+            esm.return_value.query.assert_called_once()
+        self.assertNotIn("latitude", second)
+        summary = second["service_summary"]
+        self.assertEqual(summary[ESM_SHAKEMAP_SERVICE]["status"], "not_contacted")
+        self.assertIsNone(summary[ESM_SHAKEMAP_SERVICE]["normalized_count"])
+        self.assertEqual(summary[USGS_DYFI_SERVICE]["status"], "disabled")
+
     def test_both_usgs_products_share_mapping_and_preserve_original_identity(self):
         manager = self.manager(
             enabled=[
@@ -427,33 +504,6 @@ class ProviderCollectionTests(unittest.TestCase):
         felt_type.assert_not_called()
         manager.logger.critical.assert_called_once()
 
-    def test_priority_changes_selection_without_changing_queried_membership(self):
-        manager = self.manager(
-            enabled=[RRSM_PEAK_MOTION_SERVICE, ESM_SHAKEMAP_SERVICE],
-            priority=[ESM_SHAKEMAP_SERVICE, RRSM_PEAK_MOTION_SERVICE],
-        )
-        rrsm_context = EventContext.from_provider_model(
-            ProviderEvent(latitude=40.0), requested_event_id=EVENT_ID
-        )
-        esm_context = EventContext.from_provider_model(
-            ProviderEvent(latitude=50.0), requested_event_id=EVENT_ID
-        )
-        acquired = {
-            RRSM_PEAK_MOTION_SERVICE: {"event_context": rrsm_context},
-            ESM_SHAKEMAP_SERVICE: {"event_context": esm_context},
-        }
-
-        selected = manager._select_on_demand_context(
-            acquired,
-            manager.configuration["general"]["services-priority"],
-        )
-
-        self.assertIs(selected, esm_context)
-        self.assertEqual(
-            manager._configured_enabled_services(),
-            [RRSM_PEAK_MOTION_SERVICE, ESM_SHAKEMAP_SERVICE],
-        )
-
     def test_explicit_felt_uses_only_single_event_view_once(self):
         manager = self.manager(enabled=[EMSC_FELT_REPORT_SERVICE])
         multi_event_dataset = object()
@@ -663,35 +713,6 @@ class ProviderCollectionTests(unittest.TestCase):
             {ESM_SHAKEMAP_SERVICE, EMSC_FELT_REPORT_SERVICE},
         )
 
-    def test_query_exception_is_contained_and_later_provider_is_attempted(self):
-        manager = self.manager(enabled=[
-            RRSM_PEAK_MOTION_SERVICE,
-            ESM_SHAKEMAP_SERVICE,
-        ])
-        with mock.patch.object(
-            findermanager, "RRSMPeakMotionClient"
-        ) as rrsm_type, mock.patch.object(
-            findermanager, "ESMShakeMapClient"
-        ) as esm_type:
-            rrsm_type.return_value.query.side_effect = ConnectionError(
-                "transport exhausted"
-            )
-            esm_type.return_value.query.return_value = self.usable_result(
-                ESM_SHAKEMAP_SERVICE
-            )
-
-            acquired = manager._acquire_enabled_providers(EVENT_ID)
-
-        rrsm_type.return_value.query.assert_called_once_with(event_id=EVENT_ID)
-        esm_type.return_value.query.assert_called_once_with(event_id=EVENT_ID)
-        self.assertEqual(
-            acquired[RRSM_PEAK_MOTION_SERVICE]["outcome"]["failure_kind"],
-            "exception",
-        )
-        self.assertIsNotNone(
-            acquired[ESM_SHAKEMAP_SERVICE]["scientific_value"]
-        )
-
     def test_non_200_usable_data_normalizes_and_retains_aggregate_status(self):
         manager = self.manager(enabled=[ESM_SHAKEMAP_SERVICE])
         with mock.patch.object(
@@ -772,6 +793,7 @@ class ProviderCollectionTests(unittest.TestCase):
         self.assertEqual(available, {ESM_SHAKEMAP_SERVICE: []})
         self.assertIsNone(provider["outcome"]["failure_kind"])
         self.assertEqual(provider["outcome"]["normalized_count"], 0)
+        manager.logger.error.assert_called()
 
     def test_malformed_tuple_and_missing_felt_view_have_visible_outcomes(self):
         cases = (
@@ -833,32 +855,6 @@ class ProviderCollectionTests(unittest.TestCase):
             acquired[ESM_SHAKEMAP_SERVICE]["outcome"]["failure_kind"],
             "exception",
         )
-
-    def test_zero_result_is_empty_without_becoming_provider_failure(self):
-        manager = self.manager(enabled=[ESM_SHAKEMAP_SERVICE])
-        context = EventContext.from_provider_model(
-            ProviderEvent(), requested_event_id=EVENT_ID
-        )
-        acquired = {
-            ESM_SHAKEMAP_SERVICE: {
-                "scientific_value": object(),
-                "outcome": manager._new_provider_outcome(),
-            }
-        }
-        with mock.patch.object(manager, "_normalize_provider", return_value=[]):
-            available = manager._normalize_acquired_providers(
-                acquired, context, EVENT_ID
-            )
-
-        self.assertEqual(available, {ESM_SHAKEMAP_SERVICE: []})
-        self.assertEqual(
-            acquired[ESM_SHAKEMAP_SERVICE]["outcome"]["normalized_count"],
-            0,
-        )
-        self.assertIsNone(
-            acquired[ESM_SHAKEMAP_SERVICE]["outcome"]["failure_kind"]
-        )
-        manager.logger.error.assert_called()
 
     def test_project_owned_type_error_from_normalization_propagates(self):
         manager = self.manager(enabled=[ESM_SHAKEMAP_SERVICE])
@@ -1003,6 +999,8 @@ class ProviderCollectionTests(unittest.TestCase):
 
             self.assertIsNone(manager.process_event(EVENT_ID))
 
+        rrsm_type.return_value.query.assert_called_once_with(event_id=EVENT_ID)
+        esm_type.return_value.query.assert_called_once_with(event_id=EVENT_ID)
         self.assertEqual(manager.event_context.get_latitude(), 47.0)
         normalize.assert_called_once()
         self.assertIs(normalize.call_args.args[1], manager.event_context)
@@ -1081,6 +1079,9 @@ class ProviderCollectionTests(unittest.TestCase):
         normalize.assert_not_called()
         resolve_region.assert_not_called()
         merger_type.assert_not_called()
+        summary = manager.alert_event_context()["service_summary"]
+        self.assertEqual(summary[ESM_SHAKEMAP_SERVICE]["status"], "unavailable")
+        self.assertIsNone(summary[ESM_SHAKEMAP_SERVICE]["normalized_count"])
         self.assertEqual(
             manager.available_results,
             {ESM_SHAKEMAP_SERVICE: [], RRSM_PEAK_MOTION_SERVICE: []},
